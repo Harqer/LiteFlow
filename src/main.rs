@@ -34,13 +34,20 @@ fn recognizer(threads: i32) -> Result<OnlineRecognizer> {
     };
     let mut c = OnlineRecognizerConfig::default();
     c.model_config.transducer.encoder = file("encoder-epoch-99-avg-1.int8.onnx")?;
-    c.model_config.transducer.decoder = file("decoder-epoch-99-avg-1.int8.onnx")?;
+    let decoder = match env::var("LITEFLOW_DECODER").as_deref() {
+        Ok("int8") => "decoder-epoch-99-avg-1.int8.onnx",
+        Ok("fp32") | Err(_) => "decoder-epoch-99-avg-1.onnx",
+        Ok(other) => bail!("Unsupported decoder: {other}"),
+    };
+    c.model_config.transducer.decoder = file(decoder)?;
     c.model_config.transducer.joiner = file("joiner-epoch-99-avg-1.int8.onnx")?;
     c.model_config.tokens = file("tokens.txt")?;
     c.model_config.provider = Some("cpu".into());
     c.model_config.num_threads = threads;
     c.enable_endpoint = false; // Explicit hotkey stop, not a silence timeout.
-    c.decoding_method = Some("greedy_search".into());
+    let method = env::var("LITEFLOW_DECODING").unwrap_or_else(|_| "greedy_search".into());
+    if !matches!(method.as_str(), "greedy_search" | "modified_beam_search") { bail!("Unsupported decoding method: {method}"); }
+    c.decoding_method = Some(method);
     OnlineRecognizer::create(&c).context("Could not initialize Sherpa-ONNX")
 }
 struct Decode<'a> { r: &'a OnlineRecognizer, stream: OnlineStream, rate: i32, started: Instant, first: Option<f64>, first_audio_ms: Option<f64>, samples: usize, text: String, compute: f64, steps: usize }
@@ -198,7 +205,7 @@ fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
 struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<String>, cpu: f64, mic_open_ms: f64, signal: Signal, gain: f32 }
 impl<'a> Session<'a> {
     fn start(r: &'a OnlineRecognizer, t: Instant) -> Result<Self> {
-        let gain=read_gain("LITEFLOW_GAIN",4.0)?; let cpu=cpu_ms(); let target=window(); let mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
+        let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
         let d=Decode::new(r,mic.rate,t);
         Ok(Self { mic,d,buf:Vec::with_capacity(8192),target,cpu,mic_open_ms,signal:Signal::default(),gain })
     }
@@ -272,7 +279,9 @@ fn bench(files: &[String], threads: i32, paced: bool, repeats: usize) -> Result<
         let w=Wave::read(path).ok_or_else(||anyhow!("Cannot read WAV: {path}"))?;
         let rate=w.sample_rate(); if rate<=0 || w.samples().is_empty(){bail!("Empty or invalid WAV: {path}");}
         let t=Instant::now(); let cpu=cpu_ms(); let mut d=Decode::new(&r,rate,t); let mut fed=0usize;
-        for chunk in w.samples().chunks((rate as usize/50).max(1)) {
+        let chunk_ms = env::var("LITEFLOW_BENCH_CHUNK_MS").unwrap_or_else(|_|"20".into()).parse::<usize>()?;
+        if chunk_ms == 0 || chunk_ms > 120000 { bail!("Invalid benchmark chunk size"); }
+        for chunk in w.samples().chunks((rate as usize * chunk_ms / 1000).max(1)) {
             fed+=chunk.len(); if paced { let due=Duration::from_secs_f64(fed as f64/rate as f64); if let Some(wait)=due.checked_sub(t.elapsed()){thread::sleep(wait);} }
             d.feed(chunk);
         }
