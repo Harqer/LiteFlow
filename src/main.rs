@@ -125,9 +125,85 @@ fn read_gain(key: &str, default: f32) -> Result<f32> {
     if !gain.is_finite() || !(0.1..=16.0).contains(&gain) { bail!("{key} must be between 0.1 and 16"); }
     Ok(gain)
 }
-struct Mic { stream: cpal::Stream, rx: Consumer<f32>, fault: Arc<AtomicBool>, rate: i32, name: String, channels: usize }
+// PipeWire/PulseAudio capture uses the desktop's selected source, not an ALSA guess.
+struct PulseCapture {
+    child: std::process::Child,
+    reader: Option<thread::JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+}
+impl Drop for PulseCapture {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() { let _ = reader.join(); }
+    }
+}
+enum Capture { Cpal { _stream: cpal::Stream }, Pulse { _capture: PulseCapture } }
+struct Mic { capture: Option<Capture>, rx: Consumer<f32>, fault: Arc<AtomicBool>, rate: i32, name: String, channels: usize, initial: Vec<f32> }
 impl Mic {
     fn open() -> Result<Self> {
+        let backend = env::var("LITEFLOW_AUDIO_BACKEND").unwrap_or_else(|_|"auto".into());
+        match backend.as_str() {
+            "pulse" => return Self::open_pulse()?.wait_ready(),
+            "cpal" => return Self::open_cpal()?.wait_ready(),
+            "auto" => {
+                if env::var_os("LITEFLOW_INPUT_DEVICE").is_none() && env::var_os("LITEFLOW_INPUT_CHANNEL").is_none() {
+                    match Self::open_pulse().and_then(Self::wait_ready) {
+                        Ok(m) => return Ok(m),
+                        Err(e) => eprintln!("Desktop audio unavailable, falling back to CPAL: {e:#}"),
+                    }
+                }
+                Self::open_cpal()?.wait_ready()
+            }
+            other => bail!("Unknown audio backend: {other}"),
+        }
+    }
+    fn wait_ready(mut self) -> Result<Self> {
+        let start=Instant::now();
+        while start.elapsed()<Duration::from_millis(1500) {
+            if self.fault.load(Ordering::Acquire) { bail!("Microphone stream failed before producing audio"); }
+            if let Ok(v)=self.rx.pop() { self.initial.push(v); return Ok(self); }
+            thread::sleep(Duration::from_millis(2));
+        }
+        bail!("Microphone did not produce audio within 1.5 seconds")
+    }
+    fn open_pulse() -> Result<Self> {
+        let name=match env::var("LITEFLOW_PULSE_SOURCE") {
+            Ok(s)=>s,
+            Err(env::VarError::NotPresent)=>{
+                let o=Command::new("pactl").arg("get-default-source").output().context("pactl unavailable")?;
+                if !o.status.success(){bail!("Cannot resolve desktop microphone");}
+                String::from_utf8(o.stdout)?.trim().to_owned()
+            },
+            Err(e)=>return Err(e.into()),
+        };
+        if name.is_empty() || name.ends_with(".monitor") {bail!("Select a real microphone, not a playback monitor: {name}");}
+        let mut child=Command::new("parec")
+            .args(["--raw","--format=s16le","--rate=16000","--channels=1","--latency-msec=30"])
+            .arg(format!("--device={name}"))
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().context("Cannot start desktop microphone capture (parec)")?;
+        let mut out=match child.stdout.take(){Some(out)=>out,None=>{let _=child.kill();let _=child.wait();bail!("Missing microphone audio pipe");}};
+        let (mut tx,rx)=RingBuffer::<f32>::new(16000*4);
+        let fault=Arc::new(AtomicBool::new(false)); let f=fault.clone();
+        let stopping=Arc::new(AtomicBool::new(false)); let stop=stopping.clone();
+        let reader=thread::spawn(move || {
+            let mut bytes=[0u8;640]; let mut carry=None;
+            loop {
+                let n=match out.read(&mut bytes){Ok(0)=>break,Ok(n)=>n,Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,Err(_)=>break};
+                for &b in &bytes[..n] {
+                    if let Some(lo)=carry.take() {
+                        let v=i16::from_le_bytes([lo,b]) as f32/32768.0;
+                        if tx.push(v).is_err(){f.store(true,Ordering::Release);return;}
+                    } else {carry=Some(b);}
+                }
+            }
+            if !stop.load(Ordering::Acquire){f.store(true,Ordering::Release);}
+        });
+        Ok(Self{capture:Some(Capture::Pulse{_capture:PulseCapture{child,reader:Some(reader),stopping}}),rx,fault,rate:16000,name:format!("pulse:{name}"),channels:1,initial:Vec::new()})
+    }
+    fn open_cpal() -> Result<Self> {
         let host=cpal::default_host();
         let dev=match env::var("LITEFLOW_INPUT_DEVICE") {
             Ok(name) => host.input_devices()?.find(|d|d.name().ok().as_deref()==Some(name.as_str())).with_context(||format!("Input device not found: {name}"))?,
@@ -135,7 +211,8 @@ impl Mic {
             Err(e) => return Err(e.into()),
         };
         let default=dev.default_input_config()?;
-        // Prefer model-native 16kHz mono if supported, but fall back if ALSA refuses it.
+        // Prefer the device-native channel layout; Sherpa accepts the actual sample rate.
+        if let Ok(m)=Self::open_config(&dev,default.clone()) { return Ok(m); }
         if let Ok(configs)=dev.supported_input_configs() {
             for c in configs {
                 if c.channels()==1 && c.min_sample_rate().0<=16000 && c.max_sample_rate().0>=16000 && matches!(c.sample_format(),cpal::SampleFormat::F32|cpal::SampleFormat::I16|cpal::SampleFormat::U16) {
@@ -164,7 +241,7 @@ impl Mic {
             fmt=>bail!("Unsupported microphone format: {:?}",fmt),
         };
         let name=dev.name().unwrap_or_else(|_|"unknown".into());
-        stream.play()?; Ok(Self{stream,rx,fault,rate,name,channels})
+        stream.play()?; Ok(Self{capture:Some(Capture::Cpal{_stream:stream}),rx,fault,rate,name,channels,initial:Vec::new()})
     }
 }
 fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bool, signal: &mut Signal, gain: f32) {
@@ -193,25 +270,45 @@ fn window() -> Option<String> {
     let o = Command::new("xdotool").arg("getactivewindow").output().ok()?;
     if !o.status.success() { return None; } let s=String::from_utf8_lossy(&o.stdout).trim().to_owned(); if s.is_empty(){None}else{Some(s)}
 }
+fn notify(title: &str, detail: &str) {
+    if env::var("LITEFLOW_NOTIFY").as_deref()==Ok("0"){return;}
+    let title=title.to_owned(); let detail=detail.to_owned();
+    thread::spawn(move || {
+        let _=Command::new("notify-send").args(["-a","LiteFlow","-t","1600",&title,&detail])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    });
+}
+fn terminal_target(target: &Option<String>) -> bool {
+    let Some(id)=target else{return false;};
+    let Ok(o)=Command::new("xprop").args(["-id",id.as_str(),"WM_CLASS"]).output() else{return false;};
+    let class=String::from_utf8_lossy(&o.stdout).to_lowercase();
+    ["xfce4-terminal","gnome-terminal","konsole","alacritty","kitty","tilix","terminator","wezterm","mate-terminal","lxterminal"].iter().any(|name|class.contains(name))
+}
 fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
+    // Terminal paste must never implicitly execute multiline shell input.
+    let terminal=terminal_target(target);
+    let flattened;
+    let text=if terminal {flattened=text.replace(['\r','\n']," ");flattened.as_str()} else {text};
     let mut child = Command::new("xclip").args(["-selection","clipboard","-in","-silent"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     child.stdin.take().context("xclip stdin")?.write_all(text.as_bytes())?;
     if !child.wait()?.success() { bail!("Clipboard write failed"); }
     if target.is_none() || *target != window() { return Ok("clipboard_only_focus_changed"); }
-    let key = env::var("LITEFLOW_PASTE_KEY").unwrap_or_else(|_| "ctrl+v".into());
+    let key = env::var("LITEFLOW_PASTE_KEY").unwrap_or_else(|_| if terminal {"ctrl+shift+v".into()} else {"ctrl+v".into()});
     let status = Command::new("xdotool").args(["key","--clearmodifiers","--delay","0",&key]).status()?;
     Ok(if status.success() {"paste_dispatched"} else {"clipboard_only_paste_failed"})
 }
 struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<String>, cpu: f64, mic_open_ms: f64, signal: Signal, gain: f32 }
 impl<'a> Session<'a> {
     fn start(r: &'a OnlineRecognizer, t: Instant) -> Result<Self> {
-        let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
+        let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mut mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
         let d=Decode::new(r,mic.rate,t);
-        Ok(Self { mic,d,buf:Vec::with_capacity(8192),target,cpu,mic_open_ms,signal:Signal::default(),gain })
+        let mut buf=Vec::with_capacity(8192); buf.append(&mut mic.initial);
+        notify("Listening — speak now", "Release F9 to insert your text.");
+        Ok(Self { mic,d,buf,target,cpu,mic_open_ms,signal:Signal::default(),gain })
     }
     fn stop(mut self, t: Instant) -> Result<Value> {
         // Drop capture before draining queued samples, so no new audio can arrive.
-        drop(self.mic.stream);
+        drop(self.mic.capture.take());
         drain(&mut self.mic.rx,&mut self.d,&mut self.buf,true,&mut self.signal,self.gain);
         if self.mic.fault.load(Ordering::Relaxed) { bail!("Audio overflow or capture error; transcript not pasted"); }
         let first_before_stop=self.d.first.is_some(); self.d.finish(); let raw_final_ms=ms(t.elapsed()); let text=format_text(&self.d.text); let formatted_ms=ms(t.elapsed());
@@ -254,7 +351,9 @@ fn daemon(threads: i32) -> Result<()> {
                 },
                 _=>json!({"status":"error","error":"unknown command"}),
             };
-            if reply["status"]=="error" {log(&reply);}
+            if reply["status"]=="error" {log(&reply); notify("Dictation failed","Check the selected microphone or LiteFlow log.");}
+            if reply["status"]=="empty" {notify("No speech recognized","No text was inserted. Check your microphone source.");}
+            if matches!(reply["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){notify("Transcript copied","Paste manually into the intended text field.");}
             let _=writeln!(c,"{reply}");
         }
         if let Some(s)=active.as_mut(){drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain);}
@@ -296,14 +395,14 @@ fn probe(threads: i32, seconds: u64) -> Result<()> {
     let r=recognizer(threads)?;
     let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
     let mut mic=Mic::open()?;
-    let mut audio=Vec::with_capacity(mic.rate as usize*seconds as usize);
+    let mut audio=Vec::with_capacity(mic.rate as usize*seconds as usize); audio.append(&mut mic.initial);
     eprintln!("Speak now for {seconds} seconds: the quick brown fox jumps over the lazy dog. Say the sentence once, then remain quiet.");
     let t=Instant::now();
     while t.elapsed()<Duration::from_secs(seconds) {
         while let Ok(v)=mic.rx.pop(){audio.push(v);}
         thread::sleep(Duration::from_millis(5));
     }
-    drop(mic.stream);
+    drop(mic.capture.take());
     while let Ok(v)=mic.rx.pop(){audio.push(v);}
     if mic.fault.load(Ordering::Relaxed)||audio.is_empty(){bail!("Microphone capture failed");}
     let mut any=false;
@@ -321,6 +420,25 @@ fn probe(threads: i32, seconds: u64) -> Result<()> {
     if !any {bail!("No speech recognized at any tested gain; check physical microphone/source and listen to a test recording");}
     Ok(())
 }
+// Exercises the full recognizer -> formatter -> desktop insertion path with
+// an explicitly selected WAV, independently of the live microphone.
+fn dictate_file(path: &str, threads: i32) -> Result<()> {
+    let r=recognizer(threads)?;
+    let w=Wave::read(path).context("Cannot read WAV")?;
+    if w.sample_rate()<=0 || w.samples().is_empty(){bail!("Invalid WAV");}
+    let mut d=Decode::new(&r,w.sample_rate(),Instant::now());
+    for chunk in w.samples().chunks((w.sample_rate() as usize/50).max(1)){d.feed(chunk);}
+    d.finish();
+    let text=format_text(&d.text);
+    if text.trim().is_empty(){bail!("No speech recognized; no text inserted");}
+    eprintln!("Click the target text field within five seconds. LiteFlow will insert, not submit.");
+    thread::sleep(Duration::from_secs(5));
+    let target=window();
+    let status=paste(&text,&target)?;
+    println!("{}",json!({"status":status,"text":text}));
+    if status!="paste_dispatched"{bail!("Transcript is on clipboard; paste manually");}
+    Ok(())
+}
 fn main()->Result<()> {
     let a:Vec<String>=env::args().skip(1).collect(); let cmd=a.first().map(String::as_str).unwrap_or("help");
     let threads=env::var("LITEFLOW_THREADS").unwrap_or_else(|_|"1".into()).parse::<i32>()?;
@@ -328,8 +446,9 @@ fn main()->Result<()> {
         "daemon"=>daemon(threads),"toggle"|"start"|"stop"|"cancel"|"status"|"quit"=>client(cmd),
         "bench"=>{let mut paced=true;let mut repeats=1usize;let mut files=Vec::new();let mut i=1;while i<a.len(){match a[i].as_str(){"--fast"=>paced=false,"--repeat"=>{i+=1;repeats=a.get(i).context("Missing repeat count")?.parse()?;},s if s.starts_with('-')=>bail!("Unknown flag: {s}"),_=>files.push(a[i].clone())}i+=1;}if files.is_empty()||repeats==0{bail!("bench [--fast] [--repeat N] file.wav ...");}bench(&files,threads,paced,repeats)},
         "probe"=>probe(threads,a.get(1).map(|v|v.parse::<u64>()).transpose()?.unwrap_or(7)),
+        "dictate-file"=>dictate_file(a.get(1).context("Usage: dictate-file file.wav")?,threads),
         "devices"=>{for d in cpal::default_host().input_devices()?{println!("{}",d.name()?);}Ok(())},
-        _=>{println!("liteflow-rust daemon|toggle|start|stop|cancel|status|quit|devices|probe [seconds]|bench [--fast] [--repeat N] file.wav ...");Ok(())}
+        _=>{println!("liteflow-rust daemon|toggle|start|stop|cancel|status|quit|devices|probe [seconds]|dictate-file file.wav|bench [--fast] [--repeat N] file.wav ...");Ok(())}
     }
 }
 #[cfg(test)]
