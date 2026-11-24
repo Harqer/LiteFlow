@@ -2,6 +2,13 @@
 # Update the existing desktop installation without apt, shortcut changes or a new project.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+# Keep a single update entry point; do not switch an active backend implicitly.
+case "${1:-}" in
+  --moonshine|--zipformer) exec bash moonshine-update.sh "$1";;
+esac
+if [[ $# == 0 ]] && grep -q 'exec "$HOME/.local/bin/liteflow-moonshine" daemon' "$HOME/.local/bin/liteflow-rust-daemon" 2>/dev/null; then
+  exec bash moonshine-update.sh --moonshine
+fi
 if [[ $EUID == 0 ]]; then echo "Run as your desktop user." >&2; exit 1; fi
 if ! command -v cargo >/dev/null && [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
 bin="$HOME/.local/bin/liteflow-rust"
