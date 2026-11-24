@@ -2,7 +2,23 @@ use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{json, Value};
+#[cfg(not(feature="moonshine"))]
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream, Wave};
+#[cfg(feature="moonshine")]
+use moonshine_rs::{Transcriber as OnlineRecognizer, TranscriberStream, ModelArch};
+#[cfg(feature="moonshine")]
+struct Wave { samples: Vec<f32> }
+#[cfg(feature="moonshine")]
+impl Wave {
+    fn read(path: &str) -> Option<Self> {
+        moonshine_rs::audio::load_audio_for_transcription(path).ok().map(|samples|Self{samples})
+    }
+    fn sample_rate(&self)->i32 {16000}
+    fn samples(&self)->&[f32] {&self.samples}
+}
+fn engine_name()-> &'static str {
+    if cfg!(feature="moonshine") {"moonshine-tiny-streaming"} else {"zipformer-20m"}
+}
 use std::{env, fs, io::{Read, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000.0 }
@@ -25,6 +41,7 @@ fn socket_path() -> Result<PathBuf> {
     fs::create_dir_all(&dir)?; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir.join("control.sock"))
 }
+#[cfg(not(feature="moonshine"))]
 fn recognizer(threads: i32) -> Result<OnlineRecognizer> {
     if !(1..=8).contains(&threads) { bail!("threads must be 1..8"); }
     let dir = model_dir()?;
@@ -50,41 +67,86 @@ fn recognizer(threads: i32) -> Result<OnlineRecognizer> {
     c.decoding_method = Some(method);
     OnlineRecognizer::create(&c).context("Could not initialize Sherpa-ONNX")
 }
-struct Decode<'a> { r: &'a OnlineRecognizer, stream: OnlineStream, rate: i32, started: Instant, first: Option<f64>, first_audio_ms: Option<f64>, samples: usize, text: String, compute: f64, steps: usize }
+#[cfg(feature="moonshine")]
+fn recognizer(_threads: i32) -> Result<OnlineRecognizer> {
+    let path=env::var_os("LITEFLOW_MOONSHINE_MODEL").map(PathBuf::from)
+        .context("Set LITEFLOW_MOONSHINE_MODEL to the installed Tiny Streaming model directory")?;
+    let r=OnlineRecognizer::from_files(&path,ModelArch::TinyStreaming,None)
+        .map_err(|e|anyhow!("Moonshine model initialization: {e}"))?;
+    if let Ok(terms)=env::var("LITEFLOW_KEYTERMS") {
+        if !terms.trim().is_empty(){r.set_keyterms(&terms).map_err(|e|anyhow!("Moonshine keyterms: {e}"))?;}
+    }
+    Ok(r)
+}
+struct Decode<'a> {
+    r: &'a OnlineRecognizer,
+    #[cfg(not(feature="moonshine"))] stream: OnlineStream,
+    #[cfg(feature="moonshine")] stream: Option<TranscriberStream<'a>>,
+    #[cfg(feature="moonshine")] last_poll_samples: usize,
+    rate:i32, started:Instant, first:Option<f64>, first_audio_ms:Option<f64>, samples:usize, text:String, compute:f64, steps:usize
+}
 impl<'a> Decode<'a> {
-    fn new(r: &'a OnlineRecognizer, rate: i32, started: Instant) -> Self {
-        Self { r, stream: r.create_stream(), rate, started, first: None, first_audio_ms: None, samples: 0, text: String::new(), compute: 0.0, steps: 0 }
+    fn new(r:&'a OnlineRecognizer,rate:i32,started:Instant)->Result<Self>{
+        if rate<=0 {bail!("Invalid audio sample rate");}
+        Ok(Self{
+            r,
+            #[cfg(not(feature="moonshine"))] stream:r.create_stream(),
+            #[cfg(feature="moonshine")] stream:Some(r.create_stream().map_err(|e|anyhow!("Moonshine stream start: {e}"))?),
+            #[cfg(feature="moonshine")] last_poll_samples:0,
+            rate,started,first:None,first_audio_ms:None,samples:0,text:String::new(),compute:0.0,steps:0
+        })
     }
-    fn feed(&mut self, samples: &[f32]) {
-        if samples.is_empty() { return; }
-        self.samples += samples.len();
-        let t = Instant::now(); self.stream.accept_waveform(self.rate, samples); self.decode(); self.compute += ms(t.elapsed());
-    }
-    fn decode(&mut self) {
-        while self.r.is_ready(&self.stream) {
-            self.r.decode(&self.stream); self.steps += 1;
-            if let Some(result) = self.r.get_result(&self.stream) {
-                self.text = result.text.trim().to_owned();
-                if self.first.is_none() && !self.text.is_empty() {
-                    self.first = Some(ms(self.started.elapsed()));
-                    self.first_audio_ms = Some(self.samples as f64 * 1000.0 / self.rate as f64);
-                }
-            }
+    fn set_text(&mut self,text:String){
+        self.text=text.trim().to_owned();
+        if self.first.is_none() && !self.text.is_empty(){
+            self.first=Some(ms(self.started.elapsed()));
+            self.first_audio_ms=Some(self.samples as f64*1000.0/self.rate as f64);
         }
     }
-    fn finish(&mut self) {
-        // Upstream streaming example uses 300ms of zero-valued tail context.
-        // This is supplied instantly, not recorded/waited for in real time.
-        let t = Instant::now();
-        self.stream.accept_waveform(self.rate, &vec![0.0; (self.rate as usize * 3) / 10]);
-        self.stream.input_finished(); self.decode();
-        if let Some(r) = self.r.get_result(&self.stream) { self.text = r.text.trim().to_owned(); }
-        if self.first.is_none() && !self.text.is_empty() { self.first = Some(ms(self.started.elapsed())); self.first_audio_ms = Some(self.samples as f64 * 1000.0 / self.rate as f64); }
-        self.compute += ms(t.elapsed());
+    fn feed(&mut self,samples:&[f32])->Result<()> {
+        if samples.is_empty(){return Ok(());}
+        self.samples+=samples.len();
+        let t=Instant::now();
+        #[cfg(not(feature="moonshine"))] {
+            self.stream.accept_waveform(self.rate,samples);self.decode();
+        }
+        #[cfg(feature="moonshine")] {
+            let stream=self.stream.as_mut().context("Moonshine stream already finalized")?;
+            stream.add_audio(samples,self.rate as u32).map_err(|e|anyhow!("Moonshine audio ingestion: {e}"))?;
+            // Poll only every 320ms, not every 20ms audio callback.
+            if self.samples-self.last_poll_samples >= (self.rate as usize*32/100).max(1) {
+                let result=stream.poll(false).map_err(|e|anyhow!("Moonshine streaming inference: {e}"))?;
+                self.steps+=1;self.last_poll_samples=self.samples;
+                self.set_text(result.text());
+            }
+        }
+        self.compute+=ms(t.elapsed());Ok(())
     }
-    fn metrics(&self) -> Value {
-        let audio = self.samples as f64 * 1000.0 / self.rate as f64;
-        json!({"audio_ms":audio,"first_partial_ms":self.first,"first_partial_audio_fed_ms":self.first_audio_ms,"asr_compute_ms":self.compute,"decode_steps":self.steps,"rtf_compute":if audio>0.0 {Some(self.compute/audio)} else {None},"rss_kib":mem("VmRSS:"),"peak_rss_kib":mem("VmHWM:")})
+    #[cfg(not(feature="moonshine"))]
+    fn decode(&mut self){
+        while self.r.is_ready(&self.stream){
+            self.r.decode(&self.stream);self.steps+=1;
+            if let Some(result)=self.r.get_result(&self.stream){self.set_text(result.text);}
+        }
+    }
+    fn finish(&mut self)->Result<()> {
+        let t=Instant::now();
+        #[cfg(not(feature="moonshine"))] {
+            self.stream.accept_waveform(self.rate,&vec![0.0;(self.rate as usize*3)/10]);
+            self.stream.input_finished();self.decode();
+            if let Some(result)=self.r.get_result(&self.stream){self.set_text(result.text);}
+        }
+        #[cfg(feature="moonshine")] {
+            // finalize stops the stream and forces inference on all remaining audio.
+            let result=self.stream.take().context("Moonshine stream already finalized")?
+                .finalize().map_err(|e|anyhow!("Moonshine stream finalization: {e}"))?;
+            self.steps+=1;self.set_text(result.text());
+        }
+        self.compute+=ms(t.elapsed());Ok(())
+    }
+    fn metrics(&self)->Value{
+        let audio=self.samples as f64*1000.0/self.rate as f64;
+        json!({"engine":engine_name(),"audio_ms":audio,"first_partial_ms":self.first,"first_partial_audio_fed_ms":self.first_audio_ms,"asr_compute_ms":self.compute,"decode_steps":self.steps,"rtf_compute":if audio>0.0{Some(self.compute/audio)}else{None},"rss_kib":mem("VmRSS:"),"peak_rss_kib":mem("VmHWM:")})
     }
 }
 // Preserve the strongest channel instead of mixing possibly out-of-phase mics.
@@ -308,14 +370,15 @@ impl Mic {
         stream.play()?; Ok(Self{capture:Some(Capture::Cpal{_stream:stream}),rx,fault,rate,name,channels,initial:Vec::new(),alternate:None})
     }
 }
-fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bool, signal: &mut Signal, gain: f32) {
+fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bool, signal: &mut Signal, gain: f32) -> Result<()> {
     let limit=(d.rate as usize/50).max(1);
     let mut batches=0;
     loop {
         while buf.len()<limit {match rx.pop(){Ok(v)=>buf.push(v),Err(_)=>break}}
-        if buf.len()==limit || (all&&!buf.is_empty()) {signal.apply(buf,gain);d.feed(buf);buf.clear();batches+=1;} else {break;}
+        if buf.len()==limit || (all&&!buf.is_empty()) {signal.apply(buf,gain);d.feed(buf)?;buf.clear();batches+=1;} else {break;}
         if !all&&batches>=4 {break;}
     }
+    Ok(())
 }
 fn format_text(raw: &str) -> String {
     let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -365,7 +428,7 @@ struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<Stri
 impl<'a> Session<'a> {
     fn start(r: &'a OnlineRecognizer, t: Instant) -> Result<Self> {
         let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mut mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
-        let d=Decode::new(r,mic.rate,t);
+        let d=Decode::new(r,mic.rate,t)?;
         let mut buf=Vec::with_capacity(8192); buf.append(&mut mic.initial);
         notify("Listening — speak now", "Release F9 to insert your text.");
         Ok(Self { mic,d,buf,target,cpu,mic_open_ms,signal:Signal::default(),gain })
@@ -373,9 +436,9 @@ impl<'a> Session<'a> {
     fn stop(mut self, t: Instant) -> Result<Value> {
         // Drop capture before draining queued samples, so no new audio can arrive.
         drop(self.mic.capture.take());
-        drain(&mut self.mic.rx,&mut self.d,&mut self.buf,true,&mut self.signal,self.gain);
+        drain(&mut self.mic.rx,&mut self.d,&mut self.buf,true,&mut self.signal,self.gain)?;
         if self.mic.fault.load(Ordering::Relaxed) { bail!("Audio overflow or capture error; transcript not pasted"); }
-        let first_before_stop=self.d.first.is_some(); self.d.finish();
+        let first_before_stop=self.d.first.is_some(); self.d.finish()?;
         let mut fallback_metrics=Value::Null;
         let mut selected="primary";
         // If the primary physical channel yields no words, try the other
@@ -384,12 +447,12 @@ impl<'a> Session<'a> {
             if let Some(alt)=self.mic.alternate.take() {
                 if let Ok(mut alt)=alt.lock() {
                     if !alt.truncated && !alt.samples.is_empty() {
-                        let mut other=Decode::new(self.d.r,self.mic.rate,Instant::now());
+                        let mut other=Decode::new(self.d.r,self.mic.rate,Instant::now())?;
                         let mut signal=Signal::default();
                         for chunk in alt.samples.chunks_mut((self.mic.rate as usize/50).max(1)) {
-                            signal.apply(chunk,self.gain);other.feed(chunk);
+                            signal.apply(chunk,self.gain);other.feed(chunk)?;
                         }
-                        other.finish();
+                        other.finish()?;
                         fallback_metrics=json!({"signal":signal.metrics(self.gain),"asr_compute_ms":other.compute,"decode_steps":other.steps,"recognized":!other.text.trim().is_empty()});
                         if !other.text.trim().is_empty() {
                             self.d.text=std::mem::take(&mut other.text);
@@ -421,7 +484,7 @@ fn daemon(threads: i32) -> Result<()> {
     let listener=UnixListener::bind(&p)?; let _guard=SocketGuard(p.clone()); fs::set_permissions(&p,fs::Permissions::from_mode(0o600))?; listener.set_nonblocking(true)?;
     let t=Instant::now(); let r=recognizer(threads)?;
     // Warm the inference path without activating the microphone.
-    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
     log(&json!({"event":"ready","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
     let mut active: Option<Session<'_>>=None;
     loop {
@@ -431,7 +494,7 @@ fn daemon(threads: i32) -> Result<()> {
             let mut b=[0u8;64]; let n=c.read(&mut b).unwrap_or(0); let cmd=String::from_utf8_lossy(&b[..n]);
             let reply=match cmd.trim() {
                 "quit" => {let _=c.write_all(b"{\"status\":\"stopping\"}\n"); break;},
-                "status"=>json!({"status":if active.is_some(){"recording"}else{"idle"},"rss_kib":mem("VmRSS:")}),
+                "status"=>json!({"status":if active.is_some(){"recording"}else{"idle"},"engine":engine_name(),"rss_kib":mem("VmRSS:")}),
                 "cancel"=>{active=None;json!({"status":"cancelled"})},
                 "toggle"|"start"|"stop"=>{
                     let start=cmd.trim()=="start" || (cmd.trim()=="toggle" && active.is_none());
@@ -450,7 +513,11 @@ fn daemon(threads: i32) -> Result<()> {
             if matches!(reply["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){notify("Transcript copied","Paste manually into the intended text field.");}
             let _=writeln!(c,"{reply}");
         }
-        if let Some(s)=active.as_mut(){drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain);}
+        let capture_error=active.as_mut().and_then(|s|drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain).err());
+        if let Some(e)=capture_error {
+            active=None;log(&json!({"status":"error","error":e.to_string(),"engine":engine_name()}));
+            notify("Dictation failed","Audio inference failed; no text inserted.");
+        }
         thread::sleep(Duration::from_millis(if active.is_some(){4}else{15}));
     }
     Ok(())
@@ -467,27 +534,27 @@ fn client(cmd: &str) -> Result<()> {
 }
 fn bench(files: &[String], threads: i32, paced: bool, repeats: usize) -> Result<()> {
     let t=Instant::now(); let r=recognizer(threads)?; let startup=ms(t.elapsed());
-    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
     for rep in 0..repeats { for path in files {
         let w=Wave::read(path).ok_or_else(||anyhow!("Cannot read WAV: {path}"))?;
         let rate=w.sample_rate(); if rate<=0 || w.samples().is_empty(){bail!("Empty or invalid WAV: {path}");}
-        let t=Instant::now(); let cpu=cpu_ms(); let mut d=Decode::new(&r,rate,t); let mut fed=0usize;
+        let t=Instant::now(); let cpu=cpu_ms(); let mut d=Decode::new(&r,rate,t)?; let mut fed=0usize;
         let chunk_ms = env::var("LITEFLOW_BENCH_CHUNK_MS").unwrap_or_else(|_|"20".into()).parse::<usize>()?;
         if chunk_ms == 0 || chunk_ms > 120000 { bail!("Invalid benchmark chunk size"); }
         for chunk in w.samples().chunks((rate as usize * chunk_ms / 1000).max(1)) {
             fed+=chunk.len(); if paced { let due=Duration::from_secs_f64(fed as f64/rate as f64); if let Some(wait)=due.checked_sub(t.elapsed()){thread::sleep(wait);} }
-            d.feed(chunk);
+            d.feed(chunk)?;
         }
         // Actual end of replay's audio timeline, including any decoder backlog.
         let stop=if paced{t+Duration::from_secs_f64(fed as f64/rate as f64)}else{Instant::now()};
-        let first_before_stop=d.first.is_some(); d.finish(); let final_ms=ms(stop.elapsed()); let mut m=d.metrics();
+        let first_before_stop=d.first.is_some(); d.finish()?; let final_ms=ms(stop.elapsed()); let mut m=d.metrics();
         m["first_text_before_finalize"]=json!(first_before_stop); m["event"]=json!("benchmark"); m["file"]=json!(path); m["repeat"]=json!(rep+1); m["threads"]=json!(threads); m["paced"]=json!(paced); m["model_load_ms"]=json!(startup); m["stop_to_raw_final_ms"]=json!(final_ms); m["process_cpu_ms"]=json!(cpu_ms()-cpu); m["session_wall_ms"]=json!(ms(t.elapsed())); m["text"]=json!(d.text); println!("{m}");
     }} Ok(())
 }
 fn probe(threads: i32, seconds: u64) -> Result<()> {
     if !(2..=30).contains(&seconds) {bail!("probe duration must be 2..30 seconds");}
     let r=recognizer(threads)?;
-    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
     let mut mic=Mic::open()?;
     let mut audio=Vec::with_capacity(mic.rate as usize*seconds as usize); audio.append(&mut mic.initial);
     eprintln!("Speak now for {seconds} seconds: the quick brown fox jumps over the lazy dog. Say the sentence once, then remain quiet.");
@@ -501,12 +568,12 @@ fn probe(threads: i32, seconds: u64) -> Result<()> {
     if mic.fault.load(Ordering::Relaxed)||audio.is_empty(){bail!("Microphone capture failed");}
     let mut any=false;
     for gain in [1.0,2.0,4.0,8.0] {
-        let t=Instant::now(); let mut d=Decode::new(&r,mic.rate,t); let mut signal=Signal::default();
+        let t=Instant::now(); let mut d=Decode::new(&r,mic.rate,t)?; let mut signal=Signal::default();
         let mut chunk=Vec::with_capacity((mic.rate as usize/50).max(1));
         for x in audio.chunks((mic.rate as usize/50).max(1)) {
-            chunk.clear();chunk.extend_from_slice(x);signal.apply(&mut chunk,gain);d.feed(&chunk);
+            chunk.clear();chunk.extend_from_slice(x);signal.apply(&mut chunk,gain);d.feed(&chunk)?;
         }
-        let first_before_stop=d.first.is_some(); let stop=Instant::now();d.finish();
+        let first_before_stop=d.first.is_some(); let stop=Instant::now();d.finish()?;
         any|=!d.text.trim().is_empty();
         let mut m=d.metrics();m["event"]=json!("mic_probe");m["text"]=json!(d.text);m["signal"]=signal.metrics(gain);m["input_device"]=json!(mic.name);m["input_rate"]=json!(mic.rate);m["input_channels"]=json!(mic.channels);m["first_text_before_finalize"]=json!(first_before_stop);m["stop_to_raw_final_ms"]=json!(ms(stop.elapsed()));
         println!("{m}");
@@ -520,9 +587,9 @@ fn dictate_file(path: &str, threads: i32) -> Result<()> {
     let r=recognizer(threads)?;
     let w=Wave::read(path).context("Cannot read WAV")?;
     if w.sample_rate()<=0 || w.samples().is_empty(){bail!("Invalid WAV");}
-    let mut d=Decode::new(&r,w.sample_rate(),Instant::now());
-    for chunk in w.samples().chunks((w.sample_rate() as usize/50).max(1)){d.feed(chunk);}
-    d.finish();
+    let mut d=Decode::new(&r,w.sample_rate(),Instant::now())?;
+    for chunk in w.samples().chunks((w.sample_rate() as usize/50).max(1)){d.feed(chunk)?;}
+    d.finish()?;
     let text=format_text(&d.text);
     if text.trim().is_empty(){bail!("No speech recognized; no text inserted");}
     eprintln!("Click the target text field within five seconds. LiteFlow will insert, not submit.");
@@ -537,6 +604,8 @@ fn main()->Result<()> {
     let a:Vec<String>=env::args().skip(1).collect(); let cmd=a.first().map(String::as_str).unwrap_or("help");
     let threads=env::var("LITEFLOW_THREADS").unwrap_or_else(|_|"1".into()).parse::<i32>()?;
     match cmd {
+        #[cfg(feature="moonshine")]
+        "model-manifest"=>{println!("{}",moonshine_rs::get_stt_dependencies("en",Some(ModelArch::TinyStreaming),false).map_err(|e|anyhow!("Moonshine manifest: {e}"))?);Ok(())},
         "daemon"=>daemon(threads),"toggle"|"start"|"stop"|"cancel"|"status"|"quit"=>client(cmd),
         "bench"=>{let mut paced=true;let mut repeats=1usize;let mut files=Vec::new();let mut i=1;while i<a.len(){match a[i].as_str(){"--fast"=>paced=false,"--repeat"=>{i+=1;repeats=a.get(i).context("Missing repeat count")?.parse()?;},s if s.starts_with('-')=>bail!("Unknown flag: {s}"),_=>files.push(a[i].clone())}i+=1;}if files.is_empty()||repeats==0{bail!("bench [--fast] [--repeat N] file.wav ...");}bench(&files,threads,paced,repeats)},
         "probe"=>probe(threads,a.get(1).map(|v|v.parse::<u64>()).transpose()?.unwrap_or(7)),
