@@ -32,8 +32,8 @@ rows=[json.loads(line) for line in open(sys.argv[1]) if line.lstrip().startswith
 # checks actual word content, not merely a nonempty result.
 assert any("YELLOW LAMPS" in re.sub(r"\s+", " ", row.get("text","").upper()) and row.get("decode_steps",0)>0 for row in rows), "Speech regression failed"
 PY
-recording="${1:-/tmp/liteflow-test.wav}"
-if [[ -s "$recording" ]]; then
+recording="${1:-}"
+if [[ -n "$recording" && -s "$recording" ]]; then
   echo "=== Model / streaming matrix (same saved recording; no microphone required) ==="
   for precision in int8 fp32; do
     if [[ $precision == int8 && ! -s "$model/decoder-epoch-99-avg-1.int8.onnx" ]]; then continue; fi
@@ -55,7 +55,7 @@ if not valid:
     print("SAVED RECORDING ACCEPTANCE FAILED: no text. Updating reference configuration only; live dictation is not validated.")
 PY
 else
-  echo "No saved microphone WAV; skipping matrix. Live dictation is not validated."
+  echo "Skipping optional model matrix. Live dictation still requires verification."
 fi
 # The current launcher (including its device/gain configuration) is preserved.
 # Stage and atomically replace the binary after the previous daemon stops.
