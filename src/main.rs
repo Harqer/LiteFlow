@@ -1,0 +1,334 @@
+use anyhow::{anyhow, bail, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rtrb::{Consumer, Producer, RingBuffer};
+use serde_json::{json, Value};
+use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream, Wave};
+use std::{env, fs, io::{Read, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+
+fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000.0 }
+fn cpu_ms() -> f64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } != 0 { return 0.0; }
+    t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+}
+fn mem(key: &str) -> Option<u64> {
+    fs::read_to_string("/proc/self/status").ok()?.lines().find_map(|l| {
+        l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()
+    })
+}
+fn data_dir() -> Result<PathBuf> {
+    Ok(env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(PathBuf::from(env::var("HOME")?).join(".local/share")).join("liteflow-rust"))
+}
+fn model_dir() -> Result<PathBuf> { Ok(env::var_os("LITEFLOW_MODEL").map(PathBuf::from).unwrap_or(data_dir()?.join("model"))) }
+fn socket_path() -> Result<PathBuf> {
+    let dir = PathBuf::from(env::var("XDG_RUNTIME_DIR").context("Run in your desktop login session (XDG_RUNTIME_DIR missing)")?).join("liteflow-rust");
+    fs::create_dir_all(&dir)?; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir.join("control.sock"))
+}
+fn recognizer(threads: i32) -> Result<OnlineRecognizer> {
+    if !(1..=8).contains(&threads) { bail!("threads must be 1..8"); }
+    let dir = model_dir()?;
+    let file = |name: &str| -> Result<Option<String>> {
+        let p = dir.join(name); if !p.is_file() { bail!("Missing model file: {}", p.display()); }
+        Ok(Some(p.to_str().context("non-UTF8 path")?.to_owned()))
+    };
+    let mut c = OnlineRecognizerConfig::default();
+    c.model_config.transducer.encoder = file("encoder-epoch-99-avg-1.int8.onnx")?;
+    c.model_config.transducer.decoder = file("decoder-epoch-99-avg-1.int8.onnx")?;
+    c.model_config.transducer.joiner = file("joiner-epoch-99-avg-1.int8.onnx")?;
+    c.model_config.tokens = file("tokens.txt")?;
+    c.model_config.provider = Some("cpu".into());
+    c.model_config.num_threads = threads;
+    c.enable_endpoint = false; // Explicit hotkey stop, not a silence timeout.
+    c.decoding_method = Some("greedy_search".into());
+    OnlineRecognizer::create(&c).context("Could not initialize Sherpa-ONNX")
+}
+struct Decode<'a> { r: &'a OnlineRecognizer, stream: OnlineStream, rate: i32, started: Instant, first: Option<f64>, first_audio_ms: Option<f64>, samples: usize, text: String, compute: f64, steps: usize }
+impl<'a> Decode<'a> {
+    fn new(r: &'a OnlineRecognizer, rate: i32, started: Instant) -> Self {
+        Self { r, stream: r.create_stream(), rate, started, first: None, first_audio_ms: None, samples: 0, text: String::new(), compute: 0.0, steps: 0 }
+    }
+    fn feed(&mut self, samples: &[f32]) {
+        if samples.is_empty() { return; }
+        self.samples += samples.len();
+        let t = Instant::now(); self.stream.accept_waveform(self.rate, samples); self.decode(); self.compute += ms(t.elapsed());
+    }
+    fn decode(&mut self) {
+        while self.r.is_ready(&self.stream) {
+            self.r.decode(&self.stream); self.steps += 1;
+            if let Some(result) = self.r.get_result(&self.stream) {
+                self.text = result.text.trim().to_owned();
+                if self.first.is_none() && !self.text.is_empty() {
+                    self.first = Some(ms(self.started.elapsed()));
+                    self.first_audio_ms = Some(self.samples as f64 * 1000.0 / self.rate as f64);
+                }
+            }
+        }
+    }
+    fn finish(&mut self) {
+        // Upstream streaming example uses 300ms of zero-valued tail context.
+        // This is supplied instantly, not recorded/waited for in real time.
+        let t = Instant::now();
+        self.stream.accept_waveform(self.rate, &vec![0.0; (self.rate as usize * 3) / 10]);
+        self.stream.input_finished(); self.decode();
+        if let Some(r) = self.r.get_result(&self.stream) { self.text = r.text.trim().to_owned(); }
+        if self.first.is_none() && !self.text.is_empty() { self.first = Some(ms(self.started.elapsed())); self.first_audio_ms = Some(self.samples as f64 * 1000.0 / self.rate as f64); }
+        self.compute += ms(t.elapsed());
+    }
+    fn metrics(&self) -> Value {
+        let audio = self.samples as f64 * 1000.0 / self.rate as f64;
+        json!({"audio_ms":audio,"first_partial_ms":self.first,"first_partial_audio_fed_ms":self.first_audio_ms,"asr_compute_ms":self.compute,"decode_steps":self.steps,"rtf_compute":if audio>0.0 {Some(self.compute/audio)} else {None},"rss_kib":mem("VmRSS:"),"peak_rss_kib":mem("VmHWM:")})
+    }
+}
+// Preserve the strongest channel instead of mixing possibly out-of-phase mics.
+fn channel_index<T: Copy>(data: &[T], channels: usize, convert: &impl Fn(T)->f32, selected: Option<usize>) -> usize {
+    if let Some(ch) = selected { return ch; }
+    if channels == 1 { return 0; }
+    let mut best = (0, -1.0f64);
+    for ch in 0..channels {
+        let energy = data.chunks_exact(channels).map(|f| { let x=convert(f[ch]) as f64; x*x }).sum::<f64>();
+        if energy > best.1 { best=(ch,energy); }
+    }
+    best.0
+}
+fn write_audio<T: Copy>(data: &[T], channels: usize, selected: Option<usize>, p: &mut Producer<f32>, fault: &AtomicBool, convert: impl Fn(T)->f32) {
+    let ch=channel_index(data,channels,&convert,selected);
+    for frame in data.chunks_exact(channels) {
+        let v=convert(frame[ch]);
+        if !v.is_finite() || p.push(v).is_err() { fault.store(true, Ordering::Relaxed); break; }
+    }
+}
+#[derive(Default)]
+struct Signal { count: usize, sum_sq: f64, peak: f32, clipped: usize }
+impl Signal {
+    fn apply(&mut self, buf: &mut [f32], gain: f32) {
+        for v in buf {
+            self.count+=1; self.sum_sq+=(*v as f64).powi(2); self.peak=self.peak.max(v.abs());
+            let amplified=*v*gain;
+            if amplified.abs()>1.0 { self.clipped+=1; }
+            *v=amplified.clamp(-1.0,1.0);
+        }
+    }
+    fn metrics(&self, gain: f32) -> Value {
+        json!({"raw_rms_percent":100.0*(self.sum_sq/self.count.max(1) as f64).sqrt(),"raw_peak_percent":100.0*self.peak,"gain":gain,"clipped_percent":100.0*self.clipped as f64/self.count.max(1) as f64})
+    }
+}
+fn read_gain(key: &str, default: f32) -> Result<f32> {
+    let gain=match env::var(key) { Ok(v)=>v.parse::<f32>().context("Invalid gain")?, Err(env::VarError::NotPresent)=>default, Err(e)=>return Err(e.into()) };
+    if !gain.is_finite() || !(0.1..=16.0).contains(&gain) { bail!("{key} must be between 0.1 and 16"); }
+    Ok(gain)
+}
+struct Mic { stream: cpal::Stream, rx: Consumer<f32>, fault: Arc<AtomicBool>, rate: i32, name: String, channels: usize }
+impl Mic {
+    fn open() -> Result<Self> {
+        let host=cpal::default_host();
+        let dev=match env::var("LITEFLOW_INPUT_DEVICE") {
+            Ok(name) => host.input_devices()?.find(|d|d.name().ok().as_deref()==Some(name.as_str())).with_context(||format!("Input device not found: {name}"))?,
+            Err(env::VarError::NotPresent) => host.default_input_device().context("No default microphone")?,
+            Err(e) => return Err(e.into()),
+        };
+        let default=dev.default_input_config()?;
+        // Prefer model-native 16kHz mono if supported, but fall back if ALSA refuses it.
+        if let Ok(configs)=dev.supported_input_configs() {
+            for c in configs {
+                if c.channels()==1 && c.min_sample_rate().0<=16000 && c.max_sample_rate().0>=16000 && matches!(c.sample_format(),cpal::SampleFormat::F32|cpal::SampleFormat::I16|cpal::SampleFormat::U16) {
+                    if let Ok(m)=Self::open_config(&dev,c.with_sample_rate(cpal::SampleRate(16000))) { return Ok(m); }
+                }
+            }
+        }
+        Self::open_config(&dev,default)
+    }
+    fn open_config(dev: &cpal::Device, supported: cpal::SupportedStreamConfig) -> Result<Self> {
+        let mut config=supported.config();
+        config.buffer_size=cpal::BufferSize::Default;
+        let rate=config.sample_rate.0 as i32; let channels=config.channels as usize;
+        if rate<=0 || channels==0 { bail!("Invalid microphone configuration"); }
+        let selected=match env::var("LITEFLOW_INPUT_CHANNEL") {
+            Ok(s)=>{let ch=s.parse::<usize>().context("Invalid channel index")?; if ch>=channels {bail!("Input channel {ch} unavailable in {channels}-channel config");} Some(ch)},
+            Err(env::VarError::NotPresent)=>None, Err(e)=>return Err(e.into()),
+        };
+        let (mut tx,rx)=RingBuffer::<f32>::new(rate as usize*4);
+        let fault=Arc::new(AtomicBool::new(false)); let f=fault.clone(); let e=fault.clone();
+        let error=move |_err:cpal::StreamError| { e.store(true,Ordering::Relaxed); };
+        let stream=match supported.sample_format() {
+            cpal::SampleFormat::F32=>dev.build_input_stream(&config,move |d:&[f32],_|write_audio(d,channels,selected,&mut tx,&f,|x|x),error,None)?,
+            cpal::SampleFormat::I16=>dev.build_input_stream(&config,move |d:&[i16],_|write_audio(d,channels,selected,&mut tx,&f,|x|x as f32/32768.0),error,None)?,
+            cpal::SampleFormat::U16=>dev.build_input_stream(&config,move |d:&[u16],_|write_audio(d,channels,selected,&mut tx,&f,|x|(x as f32-32768.0)/32768.0),error,None)?,
+            fmt=>bail!("Unsupported microphone format: {:?}",fmt),
+        };
+        let name=dev.name().unwrap_or_else(|_|"unknown".into());
+        stream.play()?; Ok(Self{stream,rx,fault,rate,name,channels})
+    }
+}
+fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bool, signal: &mut Signal, gain: f32) {
+    let limit=(d.rate as usize/50).max(1);
+    let mut batches=0;
+    loop {
+        while buf.len()<limit {match rx.pop(){Ok(v)=>buf.push(v),Err(_)=>break}}
+        if buf.len()==limit || (all&&!buf.is_empty()) {signal.apply(buf,gain);d.feed(buf);buf.clear();batches+=1;} else {break;}
+        if !all&&batches>=4 {break;}
+    }
+}
+fn format_text(raw: &str) -> String {
+    let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The selected English model emits uppercase text. Do not lowercase mixed-case results.
+    if !s.chars().any(char::is_lowercase) { s = s.to_lowercase(); }
+    for (a,b) in [("insert question mark","?"),("insert exclamation mark","!"),("insert period","."),("insert comma",","),("insert colon",":"),("insert new line","\n")] {
+        s = s.replace(a,b);
+    }
+    for p in [".",",","?","!",":","\n"] { s = s.replace(&format!(" {p}"),p); }
+    s = s.replace("\n ","\n");
+    let mut cap = true; let mut out = String::new();
+    for c in s.chars() { if cap && c.is_alphabetic() { out.extend(c.to_uppercase()); cap=false; } else { out.push(c); } if matches!(c,'.'|'?'|'!'|'\n') { cap=true; } }
+    out
+}
+fn window() -> Option<String> {
+    let o = Command::new("xdotool").arg("getactivewindow").output().ok()?;
+    if !o.status.success() { return None; } let s=String::from_utf8_lossy(&o.stdout).trim().to_owned(); if s.is_empty(){None}else{Some(s)}
+}
+fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
+    let mut child = Command::new("xclip").args(["-selection","clipboard","-in","-silent"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    child.stdin.take().context("xclip stdin")?.write_all(text.as_bytes())?;
+    if !child.wait()?.success() { bail!("Clipboard write failed"); }
+    if target.is_none() || *target != window() { return Ok("clipboard_only_focus_changed"); }
+    let key = env::var("LITEFLOW_PASTE_KEY").unwrap_or_else(|_| "ctrl+v".into());
+    let status = Command::new("xdotool").args(["key","--clearmodifiers","--delay","0",&key]).status()?;
+    Ok(if status.success() {"paste_dispatched"} else {"clipboard_only_paste_failed"})
+}
+struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<String>, cpu: f64, mic_open_ms: f64, signal: Signal, gain: f32 }
+impl<'a> Session<'a> {
+    fn start(r: &'a OnlineRecognizer, t: Instant) -> Result<Self> {
+        let gain=read_gain("LITEFLOW_GAIN",4.0)?; let cpu=cpu_ms(); let target=window(); let mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
+        let d=Decode::new(r,mic.rate,t);
+        Ok(Self { mic,d,buf:Vec::with_capacity(8192),target,cpu,mic_open_ms,signal:Signal::default(),gain })
+    }
+    fn stop(mut self, t: Instant) -> Result<Value> {
+        // Drop capture before draining queued samples, so no new audio can arrive.
+        drop(self.mic.stream);
+        drain(&mut self.mic.rx,&mut self.d,&mut self.buf,true,&mut self.signal,self.gain);
+        if self.mic.fault.load(Ordering::Relaxed) { bail!("Audio overflow or capture error; transcript not pasted"); }
+        let first_before_stop=self.d.first.is_some(); self.d.finish(); let raw_final_ms=ms(t.elapsed()); let text=format_text(&self.d.text); let formatted_ms=ms(t.elapsed());
+        let status=if text.trim().is_empty(){"empty"}else{paste(&text,&self.target)?};
+        let dispatch_ms=ms(t.elapsed()); let mut m=self.d.metrics();
+        m["signal"]=self.signal.metrics(self.gain); m["input_device"]=json!(self.mic.name); m["input_rate"]=json!(self.mic.rate); m["input_channels"]=json!(self.mic.channels);
+        m["first_text_before_finalize"]=json!(first_before_stop); m["event"]=json!("dictation"); m["status"]=json!(status); m["mic_open_ms"]=json!(self.mic_open_ms);
+        m["stop_to_raw_final_ms"]=json!(raw_final_ms); m["stop_to_formatted_ms"]=json!(formatted_ms); m["stop_to_dispatch_ms"]=json!(dispatch_ms);
+        m["process_cpu_ms"]=json!(cpu_ms()-self.cpu); m["session_wall_ms"]=json!(ms(self.d.started.elapsed()));
+        // No transcript persisted in daemon telemetry.
+        Ok(m)
+    }
+}
+fn log(v: &Value) { eprintln!("{v}"); }
+struct SocketGuard(PathBuf);
+impl Drop for SocketGuard { fn drop(&mut self){let _=fs::remove_file(&self.0);} }
+fn daemon(threads: i32) -> Result<()> {
+    if env::var_os("DISPLAY").is_none() { bail!("X11 DISPLAY required"); }
+    let p=socket_path()?;
+    if p.exists() { if UnixStream::connect(&p).is_ok(){bail!("LiteFlow already running");} fs::remove_file(&p)?; }
+    let listener=UnixListener::bind(&p)?; let _guard=SocketGuard(p.clone()); fs::set_permissions(&p,fs::Permissions::from_mode(0o600))?; listener.set_nonblocking(true)?;
+    let t=Instant::now(); let r=recognizer(threads)?;
+    // Warm the inference path without activating the microphone.
+    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    log(&json!({"event":"ready","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
+    let mut active: Option<Session<'_>>=None;
+    loop {
+        if let Ok((mut c,_))=listener.accept() {
+            let at=Instant::now(); c.set_read_timeout(Some(Duration::from_millis(100)))?;
+            c.set_write_timeout(Some(Duration::from_millis(100)))?;
+            let mut b=[0u8;64]; let n=c.read(&mut b).unwrap_or(0); let cmd=String::from_utf8_lossy(&b[..n]);
+            let reply=match cmd.trim() {
+                "quit" => {let _=c.write_all(b"{\"status\":\"stopping\"}\n"); break;},
+                "status"=>json!({"status":if active.is_some(){"recording"}else{"idle"},"rss_kib":mem("VmRSS:")}),
+                "cancel"=>{active=None;json!({"status":"cancelled"})},
+                "toggle"|"start"|"stop"=>{
+                    let start=cmd.trim()=="start" || (cmd.trim()=="toggle" && active.is_none());
+                    if start { if active.is_some(){json!({"status":"already_recording"})} else { match Session::start(&r,at){Ok(s)=>{active=Some(s);json!({"status":"recording","start_ms":ms(at.elapsed())})},Err(e)=>json!({"status":"error","error":e.to_string()})} } }
+                    else {match active.take(){Some(s)=>match s.stop(at){Ok(m)=>{log(&m);m},Err(e)=>json!({"status":"error","error":e.to_string()})},None=>json!({"status":"idle"})}}
+                },
+                _=>json!({"status":"error","error":"unknown command"}),
+            };
+            if reply["status"]=="error" {log(&reply);}
+            let _=writeln!(c,"{reply}");
+        }
+        if let Some(s)=active.as_mut(){drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain);}
+        thread::sleep(Duration::from_millis(if active.is_some(){4}else{15}));
+    }
+    Ok(())
+}
+fn client(cmd: &str) -> Result<()> {
+    let t=Instant::now(); let mut c=UnixStream::connect(socket_path()?).context("Daemon is not running; start liteflow-rust daemon")?;
+    c.set_read_timeout(Some(Duration::from_secs(15)))?; c.write_all(cmd.as_bytes())?; c.shutdown(std::net::Shutdown::Write)?;
+    let mut response=String::new(); c.read_to_string(&mut response)?; let mut v: Value=serde_json::from_str(&response)?; v["client_roundtrip_ms"]=json!(ms(t.elapsed())); println!("{v}");
+    if v["status"]=="error"{bail!("{}",v["error"]);}
+    if v["status"]=="empty"{bail!("No speech recognized; no text pasted");}
+    if cmd=="stop" && v["status"]=="idle"{bail!("No recording was active");}
+    if matches!(v["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){bail!("Text is on the clipboard, but paste was not dispatched");}
+    Ok(())
+}
+fn bench(files: &[String], threads: i32, paced: bool, repeats: usize) -> Result<()> {
+    let t=Instant::now(); let r=recognizer(threads)?; let startup=ms(t.elapsed());
+    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    for rep in 0..repeats { for path in files {
+        let w=Wave::read(path).ok_or_else(||anyhow!("Cannot read WAV: {path}"))?;
+        let rate=w.sample_rate(); if rate<=0 || w.samples().is_empty(){bail!("Empty or invalid WAV: {path}");}
+        let t=Instant::now(); let cpu=cpu_ms(); let mut d=Decode::new(&r,rate,t); let mut fed=0usize;
+        for chunk in w.samples().chunks((rate as usize/50).max(1)) {
+            fed+=chunk.len(); if paced { let due=Duration::from_secs_f64(fed as f64/rate as f64); if let Some(wait)=due.checked_sub(t.elapsed()){thread::sleep(wait);} }
+            d.feed(chunk);
+        }
+        // Actual end of replay's audio timeline, including any decoder backlog.
+        let stop=if paced{t+Duration::from_secs_f64(fed as f64/rate as f64)}else{Instant::now()};
+        let first_before_stop=d.first.is_some(); d.finish(); let final_ms=ms(stop.elapsed()); let mut m=d.metrics();
+        m["first_text_before_finalize"]=json!(first_before_stop); m["event"]=json!("benchmark"); m["file"]=json!(path); m["repeat"]=json!(rep+1); m["threads"]=json!(threads); m["paced"]=json!(paced); m["model_load_ms"]=json!(startup); m["stop_to_raw_final_ms"]=json!(final_ms); m["process_cpu_ms"]=json!(cpu_ms()-cpu); m["session_wall_ms"]=json!(ms(t.elapsed())); m["text"]=json!(d.text); println!("{m}");
+    }} Ok(())
+}
+fn probe(threads: i32, seconds: u64) -> Result<()> {
+    if !(2..=30).contains(&seconds) {bail!("probe duration must be 2..30 seconds");}
+    let r=recognizer(threads)?;
+    let mut warm=Decode::new(&r,16000,Instant::now()); warm.feed(&vec![0.0;16000]); warm.finish(); drop(warm);
+    let mut mic=Mic::open()?;
+    let mut audio=Vec::with_capacity(mic.rate as usize*seconds as usize);
+    eprintln!("Speak now for {seconds} seconds: the quick brown fox jumps over the lazy dog. Say the sentence once, then remain quiet.");
+    let t=Instant::now();
+    while t.elapsed()<Duration::from_secs(seconds) {
+        while let Ok(v)=mic.rx.pop(){audio.push(v);}
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(mic.stream);
+    while let Ok(v)=mic.rx.pop(){audio.push(v);}
+    if mic.fault.load(Ordering::Relaxed)||audio.is_empty(){bail!("Microphone capture failed");}
+    let mut any=false;
+    for gain in [1.0,2.0,4.0,8.0] {
+        let t=Instant::now(); let mut d=Decode::new(&r,mic.rate,t); let mut signal=Signal::default();
+        let mut chunk=Vec::with_capacity((mic.rate as usize/50).max(1));
+        for x in audio.chunks((mic.rate as usize/50).max(1)) {
+            chunk.clear();chunk.extend_from_slice(x);signal.apply(&mut chunk,gain);d.feed(&chunk);
+        }
+        let first_before_stop=d.first.is_some(); let stop=Instant::now();d.finish();
+        any|=!d.text.trim().is_empty();
+        let mut m=d.metrics();m["event"]=json!("mic_probe");m["text"]=json!(d.text);m["signal"]=signal.metrics(gain);m["input_device"]=json!(mic.name);m["input_rate"]=json!(mic.rate);m["input_channels"]=json!(mic.channels);m["first_text_before_finalize"]=json!(first_before_stop);m["stop_to_raw_final_ms"]=json!(ms(stop.elapsed()));
+        println!("{m}");
+    }
+    if !any {bail!("No speech recognized at any tested gain; check physical microphone/source and listen to a test recording");}
+    Ok(())
+}
+fn main()->Result<()> {
+    let a:Vec<String>=env::args().skip(1).collect(); let cmd=a.first().map(String::as_str).unwrap_or("help");
+    let threads=env::var("LITEFLOW_THREADS").unwrap_or_else(|_|"1".into()).parse::<i32>()?;
+    match cmd {
+        "daemon"=>daemon(threads),"toggle"|"start"|"stop"|"cancel"|"status"|"quit"=>client(cmd),
+        "bench"=>{let mut paced=true;let mut repeats=1usize;let mut files=Vec::new();let mut i=1;while i<a.len(){match a[i].as_str(){"--fast"=>paced=false,"--repeat"=>{i+=1;repeats=a.get(i).context("Missing repeat count")?.parse()?;},s if s.starts_with('-')=>bail!("Unknown flag: {s}"),_=>files.push(a[i].clone())}i+=1;}if files.is_empty()||repeats==0{bail!("bench [--fast] [--repeat N] file.wav ...");}bench(&files,threads,paced,repeats)},
+        "probe"=>probe(threads,a.get(1).map(|v|v.parse::<u64>()).transpose()?.unwrap_or(7)),
+        "devices"=>{for d in cpal::default_host().input_devices()?{println!("{}",d.name()?);}Ok(())},
+        _=>{println!("liteflow-rust daemon|toggle|start|stop|cancel|status|quit|devices|probe [seconds]|bench [--fast] [--repeat N] file.wav ...");Ok(())}
+    }
+}
+#[cfg(test)]
+mod tests { use super::*; #[test] fn punctuation(){assert_eq!(format_text("HELLO INSERT COMMA WORLD INSERT PERIOD NEXT"),"Hello, world. Next");} #[test] fn blank(){assert_eq!(format_text("  "),"");} #[test] fn new_line(){assert_eq!(format_text("FIRST INSERT NEW LINE SECOND"),"First\nSecond");} }
+
+#[cfg(test)]
+mod audio_tests { use super::*;
+    #[test] fn stereo_phase_cancellation_avoided(){let a=[0.1,-0.8,0.2,-0.7];assert_eq!(channel_index(&a,2,&|x|x,None),1);assert_eq!(channel_index(&a,2,&|x|x,Some(0)),0);}
+    #[test] fn gain_and_clipping(){let mut a=[0.1,-0.5,0.0];let mut s=Signal::default();s.apply(&mut a,4.0);assert!((a[0]-0.4).abs()<1e-6);assert_eq!(a[1],-1.0);assert_eq!(s.clipped,1);assert_eq!(s.count,3);assert_eq!(s.peak,0.5);}
+    #[test] fn silence_stays_silent(){let mut a=[0.0;320];let mut s=Signal::default();s.apply(&mut a,8.0);assert_eq!(a,[0.0;320]);assert_eq!(s.clipped,0);}
+}

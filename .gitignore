@@ -1,0 +1,13 @@
+/target/
+/models/
+/samples/
+*.onnx
+*.wav
+*.raw
+*.log
+*.bak
+*.zip
+*.orig
+__pycache__/
+.env
+install-local.sh
