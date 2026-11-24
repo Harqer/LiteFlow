@@ -148,6 +148,7 @@ impl Mic {
             "pulse" => return Self::open_pulse()?.wait_ready(),
             "cpal" => return Self::open_cpal()?.wait_ready(),
             "auto" => {
+                if env::var_os("LITEFLOW_PULSE_SOURCE").is_some() { return Self::open_pulse()?.wait_ready(); }
                 if env::var_os("LITEFLOW_INPUT_DEVICE").is_none() && env::var_os("LITEFLOW_INPUT_CHANNEL").is_none() {
                     match Self::open_pulse().and_then(Self::wait_ready) {
                         Ok(m) => return Ok(m),
@@ -271,7 +272,7 @@ fn window() -> Option<String> {
     if !o.status.success() { return None; } let s=String::from_utf8_lossy(&o.stdout).trim().to_owned(); if s.is_empty(){None}else{Some(s)}
 }
 fn notify(title: &str, detail: &str) {
-    if env::var("LITEFLOW_NOTIFY").as_deref()==Ok("0"){return;}
+    if matches!(env::var("LITEFLOW_NOTIFY").as_deref(), Ok("0")){return;}
     let title=title.to_owned(); let detail=detail.to_owned();
     thread::spawn(move || {
         let _=Command::new("notify-send").args(["-a","LiteFlow","-t","1600",&title,&detail])
@@ -282,7 +283,7 @@ fn terminal_target(target: &Option<String>) -> bool {
     let Some(id)=target else{return false;};
     let Ok(o)=Command::new("xprop").args(["-id",id.as_str(),"WM_CLASS"]).output() else{return false;};
     let class=String::from_utf8_lossy(&o.stdout).to_lowercase();
-    ["xfce4-terminal","gnome-terminal","konsole","alacritty","kitty","tilix","terminator","wezterm","mate-terminal","lxterminal"].iter().any(|name|class.contains(name))
+    ["xfce4-terminal","gnome-terminal","konsole","alacritty","kitty","tilix","terminator","wezterm","mate-terminal","lxterminal"].iter().any(|&name|class.contains(name))
 }
 fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
     // Terminal paste must never implicitly execute multiline shell input.
