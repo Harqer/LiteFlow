@@ -134,6 +134,47 @@ fn read_gain(key: &str, default: f32) -> Result<f32> {
     Ok(gain)
 }
 // PipeWire/PulseAudio capture uses the desktop's selected source, not an ALSA guess.
+// Keep a bounded second channel in memory until the utterance is finalized.
+// Never persist microphone audio to disk.
+#[derive(Default)]
+struct AlternateAudio { samples: Vec<f32>, truncated: bool }
+impl AlternateAudio {
+    fn append(&mut self, samples: &[f32]) {
+        const MAX_SAMPLES: usize = 16000 * 120;
+        if self.truncated { return; }
+        if self.samples.len() + samples.len() > MAX_SAMPLES {
+            self.samples.clear(); self.truncated = true;
+        } else { self.samples.extend_from_slice(samples); }
+    }
+}
+// Raw PulseAudio reads may end mid-sample or mid-stereo frame.
+#[derive(Default)]
+struct Pcm16Reader { low: Option<u8>, channel: usize }
+impl Pcm16Reader {
+    fn read(&mut self, bytes: &[u8], channels: usize, mut sample: impl FnMut(usize,f32)) {
+        for &byte in bytes {
+            if let Some(lo)=self.low.take() {
+                sample(self.channel,i16::from_le_bytes([lo,byte]) as f32/32768.0);
+                self.channel=(self.channel+1)%channels;
+            } else {self.low=Some(byte);}
+        }
+    }
+}
+fn pulse_channel_count(name: &str) -> usize {
+    if let Ok(o)=Command::new("pactl").args(["--format=json","list","sources"]).output() {
+        if o.status.success() {
+            if let Ok(Value::Array(sources))=serde_json::from_slice::<Value>(&o.stdout) {
+                if let Some(src)=sources.iter().find(|s|s["name"].as_str()==Some(name)) {
+                    let map=&src["channel_map"];
+                    let n=map.as_array().map(|m|m.len()).or_else(||map.as_str().map(|m|m.split(',').filter(|v|!v.trim().is_empty()).count()));
+                    if let Some(n)=n {return if n==2{2}else{1};}
+                }
+            }
+        }
+    }
+    // ALSA's standard analog-stereo profile explicitly identifies two channels.
+    if name.ends_with(".analog-stereo"){2}else{1}
+}
 struct PulseCapture {
     child: std::process::Child,
     reader: Option<thread::JoinHandle<()>>,
@@ -148,7 +189,7 @@ impl Drop for PulseCapture {
     }
 }
 enum Capture { Cpal { _stream: cpal::Stream }, Pulse { _capture: PulseCapture } }
-struct Mic { capture: Option<Capture>, rx: Consumer<f32>, fault: Arc<AtomicBool>, rate: i32, name: String, channels: usize, initial: Vec<f32> }
+struct Mic { capture: Option<Capture>, rx: Consumer<f32>, fault: Arc<AtomicBool>, rate: i32, name: String, channels: usize, initial: Vec<f32>, alternate: Option<Arc<std::sync::Mutex<AlternateAudio>>> }
 impl Mic {
     fn open() -> Result<Self> {
         let backend = env::var("LITEFLOW_AUDIO_BACKEND").unwrap_or_else(|_|"auto".into());
@@ -188,29 +229,43 @@ impl Mic {
             Err(e)=>return Err(e.into()),
         };
         if name.is_empty() || name.ends_with(".monitor") {bail!("Select a real microphone, not a playback monitor: {name}");}
-        let mut child=Command::new("parec")
-            .args(["--raw","--format=s16le","--rate=16000","--channels=1","--latency-msec=30"])
-            .arg(format!("--device={name}"))
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        let channels=pulse_channel_count(&name);
+        let primary=match env::var("LITEFLOW_PULSE_CHANNEL") {
+            Ok(s)=>s.parse::<usize>().context("Invalid PulseAudio channel index")?,
+            Err(env::VarError::NotPresent)=>0,
+            Err(e)=>return Err(e.into()),
+        };
+        if primary>=channels {bail!("PulseAudio channel {primary} unavailable in {channels}-channel source");}
+        let mut cmd=Command::new("parec");
+        cmd.args(["--raw","--format=s16le","--rate=16000","--latency-msec=30"])
+            .arg(format!("--channels={channels}")).arg(format!("--device={name}"));
+        if channels==2 {cmd.args(["--no-remix","--no-remap","--channel-map=front-left,front-right"]);}
+        let mut child=cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().context("Cannot start desktop microphone capture (parec)")?;
         let mut out=match child.stdout.take(){Some(out)=>out,None=>{let _=child.kill();let _=child.wait();bail!("Missing microphone audio pipe");}};
         let (mut tx,rx)=RingBuffer::<f32>::new(16000*4);
         let fault=Arc::new(AtomicBool::new(false)); let f=fault.clone();
         let stopping=Arc::new(AtomicBool::new(false)); let stop=stopping.clone();
+        let alternate=if channels==2 {Some(Arc::new(std::sync::Mutex::new(AlternateAudio::default())))}else{None};
+        let alt=alternate.clone();
         let reader=thread::spawn(move || {
-            let mut bytes=[0u8;640]; let mut carry=None;
+            let mut bytes=[0u8;1280]; let mut pcm=Pcm16Reader::default(); let mut other=Vec::with_capacity(640);
             loop {
                 let n=match out.read(&mut bytes){Ok(0)=>break,Ok(n)=>n,Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,Err(_)=>break};
-                for &b in &bytes[..n] {
-                    if let Some(lo)=carry.take() {
-                        let v=i16::from_le_bytes([lo,b]) as f32/32768.0;
-                        if tx.push(v).is_err(){f.store(true,Ordering::Release);return;}
-                    } else {carry=Some(b);}
+                other.clear();
+                pcm.read(&bytes[..n],channels,|ch,v|{
+                    if ch==primary {
+                        if tx.push(v).is_err(){f.store(true,Ordering::Release);}
+                    } else {other.push(v);}
+                });
+                if f.load(Ordering::Acquire){return;}
+                if let Some(a)=&alt {
+                    match a.lock(){Ok(mut a)=>a.append(&other),Err(_)=>{f.store(true,Ordering::Release);return;}}
                 }
             }
             if !stop.load(Ordering::Acquire){f.store(true,Ordering::Release);}
         });
-        Ok(Self{capture:Some(Capture::Pulse{_capture:PulseCapture{child,reader:Some(reader),stopping}}),rx,fault,rate:16000,name:format!("pulse:{name}"),channels:1,initial:Vec::new()})
+        Ok(Self{capture:Some(Capture::Pulse{_capture:PulseCapture{child,reader:Some(reader),stopping}}),rx,fault,rate:16000,name:format!("pulse:{name}:channel-{primary}"),channels,initial:Vec::new(),alternate})
     }
     fn open_cpal() -> Result<Self> {
         let host=cpal::default_host();
@@ -250,7 +305,7 @@ impl Mic {
             fmt=>bail!("Unsupported microphone format: {:?}",fmt),
         };
         let name=dev.name().unwrap_or_else(|_|"unknown".into());
-        stream.play()?; Ok(Self{capture:Some(Capture::Cpal{_stream:stream}),rx,fault,rate,name,channels,initial:Vec::new()})
+        stream.play()?; Ok(Self{capture:Some(Capture::Cpal{_stream:stream}),rx,fault,rate,name,channels,initial:Vec::new(),alternate:None})
     }
 }
 fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bool, signal: &mut Signal, gain: f32) {
@@ -320,9 +375,34 @@ impl<'a> Session<'a> {
         drop(self.mic.capture.take());
         drain(&mut self.mic.rx,&mut self.d,&mut self.buf,true,&mut self.signal,self.gain);
         if self.mic.fault.load(Ordering::Relaxed) { bail!("Audio overflow or capture error; transcript not pasted"); }
-        let first_before_stop=self.d.first.is_some(); self.d.finish(); let raw_final_ms=ms(t.elapsed()); let text=format_text(&self.d.text); let formatted_ms=ms(t.elapsed());
+        let first_before_stop=self.d.first.is_some(); self.d.finish();
+        let mut fallback_metrics=Value::Null;
+        let mut selected="primary";
+        // If the primary physical channel yields no words, try the other
+        // independently, with the exact same recognizer and no stereo downmix.
+        if self.d.text.trim().is_empty() {
+            if let Some(alt)=self.mic.alternate.take() {
+                if let Ok(mut alt)=alt.lock() {
+                    if !alt.truncated && !alt.samples.is_empty() {
+                        let mut other=Decode::new(self.d.r,self.mic.rate,Instant::now());
+                        let mut signal=Signal::default();
+                        for chunk in alt.samples.chunks_mut((self.mic.rate as usize/50).max(1)) {
+                            signal.apply(chunk,self.gain);other.feed(chunk);
+                        }
+                        other.finish();
+                        fallback_metrics=json!({"signal":signal.metrics(self.gain),"asr_compute_ms":other.compute,"decode_steps":other.steps,"recognized":!other.text.trim().is_empty()});
+                        if !other.text.trim().is_empty() {
+                            self.d.text=std::mem::take(&mut other.text);
+                            selected="alternate";
+                        }
+                    }
+                }
+            }
+        }
+        let raw_final_ms=ms(t.elapsed()); let text=format_text(&self.d.text); let formatted_ms=ms(t.elapsed());
         let status=if text.trim().is_empty(){"empty"}else{paste(&text,&self.target)?};
         let dispatch_ms=ms(t.elapsed()); let mut m=self.d.metrics();
+        m["recognition_channel"]=json!(selected);m["alternate_channel"]=fallback_metrics;
         m["signal"]=self.signal.metrics(self.gain); m["input_device"]=json!(self.mic.name); m["input_rate"]=json!(self.mic.rate); m["input_channels"]=json!(self.mic.channels);
         m["first_text_before_finalize"]=json!(first_before_stop); m["event"]=json!("dictation"); m["status"]=json!(status); m["mic_open_ms"]=json!(self.mic_open_ms);
         m["stop_to_raw_final_ms"]=json!(raw_final_ms); m["stop_to_formatted_ms"]=json!(formatted_ms); m["stop_to_dispatch_ms"]=json!(dispatch_ms);
@@ -475,4 +555,20 @@ mod audio_tests { use super::*;
     #[test] fn loud_input_is_not_boosted(){let mut a=[1.0,-0.8,0.2];let mut s=Signal::default();s.apply(&mut a,4.0);assert_eq!(a,[1.0,-0.8,0.2]);assert_eq!(s.clipped,0);assert_eq!(s.raw_saturated,1);}
     #[test] fn quiet_input_preserves_configured_gain(){let mut a=[0.02,-0.1];let mut s=Signal::default();s.apply(&mut a,4.0);assert!((a[1]+0.4).abs()<1e-6);assert_eq!(s.limited_samples,0);}
     #[test] fn silence_stays_silent(){let mut a=[0.0;320];let mut s=Signal::default();s.apply(&mut a,8.0);assert_eq!(a,[0.0;320]);assert_eq!(s.clipped,0);}
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+    #[test] fn pcm_preserves_stereo_channels_across_odd_reads() {
+        let mut pcm=Pcm16Reader::default(); let mut samples=Vec::new();
+        let bytes:Vec<u8>=[32767_i16,-32768,8192,-16384].iter().flat_map(|s|s.to_le_bytes()).collect();
+        for chunk in bytes.chunks(3){pcm.read(chunk,2,|ch,v|samples.push((ch,v)));}
+        assert_eq!(samples,vec![(0,32767.0/32768.0),(1,-1.0),(0,0.25),(1,-0.5)]);
+    }
+    #[test] fn pcm_mono_has_correct_signed_scale() {
+        let mut pcm=Pcm16Reader::default(); let mut samples=Vec::new();
+        pcm.read(&[0,128,0,0,255,127],1,|ch,v|samples.push((ch,v)));
+        assert_eq!(samples,vec![(0,-1.0),(0,0.0),(0,32767.0/32768.0)]);
+    }
 }
