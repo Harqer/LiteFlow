@@ -393,6 +393,12 @@ fn format_text(raw: &str) -> String {
     for c in s.chars() { if cap && c.is_alphabetic() { out.extend(c.to_uppercase()); cap=false; } else { out.push(c); } if matches!(c,'.'|'?'|'!'|'\n') { cap=true; } }
     out
 }
+// Moonshine already returns cased and punctuated natural language. Do
+// not run the uppercase Zipformer post-processing over its native text.
+fn format_recognition(raw:&str)->String {
+    #[cfg(feature="moonshine")] {raw.trim().to_owned()}
+    #[cfg(not(feature="moonshine"))] {format_text(raw)}
+}
 fn window() -> Option<String> {
     let o = Command::new("xdotool").arg("getactivewindow").output().ok()?;
     if !o.status.success() { return None; } let s=String::from_utf8_lossy(&o.stdout).trim().to_owned(); if s.is_empty(){None}else{Some(s)}
@@ -462,7 +468,7 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        let raw_final_ms=ms(t.elapsed()); let text=format_text(&self.d.text); let formatted_ms=ms(t.elapsed());
+        let raw_final_ms=ms(t.elapsed()); let text=format_recognition(&self.d.text); let formatted_ms=ms(t.elapsed());
         let status=if text.trim().is_empty(){"empty"}else{paste(&text,&self.target)?};
         let dispatch_ms=ms(t.elapsed()); let mut m=self.d.metrics();
         m["recognition_channel"]=json!(selected);m["alternate_channel"]=fallback_metrics;
@@ -590,7 +596,7 @@ fn dictate_file(path: &str, threads: i32) -> Result<()> {
     let mut d=Decode::new(&r,w.sample_rate(),Instant::now())?;
     for chunk in w.samples().chunks((w.sample_rate() as usize/50).max(1)){d.feed(chunk)?;}
     d.finish()?;
-    let text=format_text(&d.text);
+    let text=format_recognition(&d.text);
     if text.trim().is_empty(){bail!("No speech recognized; no text inserted");}
     eprintln!("Click the target text field within five seconds. LiteFlow will insert, not submit.");
     thread::sleep(Duration::from_secs(5));
@@ -641,3 +647,7 @@ mod pcm_tests {
         assert_eq!(samples,vec![(0,-1.0),(0,0.0),(0,32767.0/32768.0)]);
     }
 }
+
+#[cfg(all(test,feature="moonshine"))]
+#[test]
+fn preserves_native_punctuation_and_acronyms(){assert_eq!(format_recognition("CPU, GPU, and RAM."),"CPU, GPU, and RAM.");assert_eq!(format_recognition("CPU"),"CPU");}
