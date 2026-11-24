@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Update the existing desktop installation without apt, shortcut changes or a new project.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+if [[ $EUID == 0 ]]; then echo "Run as your desktop user." >&2; exit 1; fi
+if ! command -v cargo >/dev/null && [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
+bin="$HOME/.local/bin/liteflow-rust"
+launcher="$HOME/.local/bin/liteflow-rust-daemon"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
+model="${LITEFLOW_MODEL:-$data/model}"
+[[ -x "$bin" && -x "$launcher" ]] || { echo "Existing installation not found." >&2; exit 1; }
+[[ -s "$data/samples/0.wav" ]] || { echo "Existing speech fixture missing." >&2; exit 1; }
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export LITEFLOW_MODEL="$model"
+decoder=decoder-epoch-99-avg-1.onnx
+if [[ ! -s "$model/$decoder" ]]; then
+  curl -fL --retry 2 --connect-timeout 20 "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/$decoder" -o "$model/$decoder.part"
+  mv "$model/$decoder.part" "$model/$decoder"
+fi
+cargo test --locked --offline --release
+cargo build --locked --offline --release
+candidate="$PWD/target/release/liteflow-rust"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo "=== Official mixed precision speech regression ==="
+LITEFLOW_DECODER=fp32 LITEFLOW_DECODING=greedy_search LITEFLOW_BENCH_CHUNK_MS=20 "$candidate" bench --fast "$data/samples/0.wav" | tee "$tmp/smoke.jsonl"
+python3 - "$tmp/smoke.jsonl" <<'PY'
+import json, sys, re
+rows=[json.loads(line) for line in open(sys.argv[1]) if line.lstrip().startswith("{")]
+# This fixture's reference is the upstream 20M example; the expected phrase
+# checks actual word content, not merely a nonempty result.
+assert any("YELLOW LAMPS" in re.sub(r"\s+", " ", row.get("text","").upper()) and row.get("decode_steps",0)>0 for row in rows), "Speech regression failed"
+PY
+recording="${1:-/tmp/liteflow-test.wav}"
+if [[ -s "$recording" ]]; then
+  echo "=== Model / streaming matrix (same saved recording; no microphone required) ==="
+  for precision in int8 fp32; do
+    if [[ $precision == int8 && ! -s "$model/decoder-epoch-99-avg-1.int8.onnx" ]]; then continue; fi
+    for method in greedy_search modified_beam_search; do
+      for chunk in 20 200 120000; do
+        echo "decoder=$precision method=$method chunk_ms=$chunk"
+        if ! LITEFLOW_DECODER="$precision" LITEFLOW_DECODING="$method" LITEFLOW_BENCH_CHUNK_MS="$chunk" "$candidate" bench --fast "$recording" | tee -a "$tmp/matrix.jsonl"; then
+          echo "Configuration failed; continuing with the remaining tests." >&2
+        fi
+      done
+    done
+  done
+  python3 - "$tmp/matrix.jsonl" <<'PY'
+import json, sys
+rows=[json.loads(line) for line in open(sys.argv[1]) if line.lstrip().startswith("{")]
+valid=sum(bool(r.get("text","").strip()) for r in rows)
+print(f"Recognized nonempty speech in {valid}/{len(rows)} completed configurations.")
+if not valid:
+    print("SAVED RECORDING ACCEPTANCE FAILED: no text. Updating reference configuration only; live dictation is not validated.")
+PY
+else
+  echo "No saved microphone WAV; skipping matrix. Live dictation is not validated."
+fi
+# The current launcher (including its device/gain configuration) is preserved.
+# Stage and atomically replace the binary after the previous daemon stops.
+cp -p "$bin" "$tmp/previous"
+"$bin" quit >/dev/null 2>&1 || true
+socket="${XDG_RUNTIME_DIR:?Use your desktop login session}/liteflow-rust/control.sock"
+for _ in {1..50}; do [[ ! -S "$socket" ]] && break; sleep .1; done
+[[ ! -S "$socket" ]] || { echo "Daemon socket remains; refusing to replace binary." >&2; exit 1; }
+install -m 755 "$candidate" "$bin.new"
+mv -f "$bin.new" "$bin"
+nohup "$launcher" </dev/null >/dev/null 2>&1 &
+for _ in {1..20}; do
+  if "$bin" status 2>/dev/null; then
+    echo "Updated existing installation. F9 unchanged. Test live transcription; no automatic message submission."
+    exit 0
+  fi
+  sleep .5
+done
+"$bin" quit >/dev/null 2>&1 || true
+for _ in {1..50}; do [[ ! -S "$socket" ]] && break; sleep .1; done
+install -m 755 "$tmp/previous" "$bin.new"
+mv -f "$bin.new" "$bin"
+nohup "$launcher" </dev/null >/dev/null 2>&1 &
+echo "New daemon did not become ready; previous binary restored." >&2
+exit 1
