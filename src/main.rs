@@ -106,18 +106,26 @@ fn write_audio<T: Copy>(data: &[T], channels: usize, selected: Option<usize>, p:
     }
 }
 #[derive(Default)]
-struct Signal { count: usize, sum_sq: f64, peak: f32, clipped: usize }
+struct Signal { count: usize, sum_sq: f64, sum: f64, peak: f32, raw_saturated: usize, clipped: usize, limited_samples: usize }
 impl Signal {
     fn apply(&mut self, buf: &mut [f32], gain: f32) {
+        // Never apply extra software boost to an already loud PCM block.
+        // Preserve unity gain for loud inputs instead of clipping them further.
+        // Capture-side saturation is separately reported; it cannot be undone.
+        let peak=buf.iter().fold(0.0_f32,|p,v|p.max(v.abs()));
+        let effective=if gain>1.0 && peak>0.0 { gain.min((0.95/peak).max(1.0)) } else { gain };
+        if effective<gain {self.limited_samples+=buf.len();}
         for v in buf {
-            self.count+=1; self.sum_sq+=(*v as f64).powi(2); self.peak=self.peak.max(v.abs());
-            let amplified=*v*gain;
+            self.count+=1; self.sum_sq+=(*v as f64).powi(2); self.sum+=*v as f64; self.peak=self.peak.max(v.abs());
+            if v.abs()>=0.999 {self.raw_saturated+=1;}
+            let amplified=*v*effective;
             if amplified.abs()>1.0 { self.clipped+=1; }
             *v=amplified.clamp(-1.0,1.0);
         }
     }
     fn metrics(&self, gain: f32) -> Value {
-        json!({"raw_rms_percent":100.0*(self.sum_sq/self.count.max(1) as f64).sqrt(),"raw_peak_percent":100.0*self.peak,"gain":gain,"clipped_percent":100.0*self.clipped as f64/self.count.max(1) as f64})
+        let n=self.count.max(1) as f64;
+        json!({"raw_rms_percent":100.0*(self.sum_sq/n).sqrt(),"raw_peak_percent":100.0*self.peak,"raw_mean_percent":100.0*self.sum/n,"raw_saturated_percent":100.0*self.raw_saturated as f64/n,"gain":gain,"gain_limited_percent":100.0*self.limited_samples as f64/n,"clipped_percent":100.0*self.clipped as f64/n})
     }
 }
 fn read_gain(key: &str, default: f32) -> Result<f32> {
@@ -353,7 +361,12 @@ fn daemon(threads: i32) -> Result<()> {
                 _=>json!({"status":"error","error":"unknown command"}),
             };
             if reply["status"]=="error" {log(&reply); notify("Dictation failed","Check the selected microphone or LiteFlow log.");}
-            if reply["status"]=="empty" {notify("No speech recognized","No text was inserted. Check your microphone source.");}
+            if reply["status"]=="empty" {
+                let raw_saturated=reply["signal"]["raw_saturated_percent"].as_f64().unwrap_or(0.0);
+                let rms=reply["signal"]["raw_rms_percent"].as_f64().unwrap_or(0.0);
+                if raw_saturated>=0.1 || rms>35.0 {notify("No speech recognized — input overloaded or noisy","Reduce the microphone input level or select another source. No text inserted.");}
+                else {notify("No speech recognized","No text was inserted. Check your microphone source.");}
+            }
             if matches!(reply["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){notify("Transcript copied","Paste manually into the intended text field.");}
             let _=writeln!(c,"{reply}");
         }
@@ -458,6 +471,8 @@ mod tests { use super::*; #[test] fn punctuation(){assert_eq!(format_text("HELLO
 #[cfg(test)]
 mod audio_tests { use super::*;
     #[test] fn stereo_phase_cancellation_avoided(){let a=[0.1,-0.8,0.2,-0.7];assert_eq!(channel_index(&a,2,&|x|x,None),1);assert_eq!(channel_index(&a,2,&|x|x,Some(0)),0);}
-    #[test] fn gain_and_clipping(){let mut a=[0.1,-0.5,0.0];let mut s=Signal::default();s.apply(&mut a,4.0);assert!((a[0]-0.4).abs()<1e-6);assert_eq!(a[1],-1.0);assert_eq!(s.clipped,1);assert_eq!(s.count,3);assert_eq!(s.peak,0.5);}
+    #[test] fn gain_and_clipping(){let mut a=[0.1,-0.5,0.0];let mut s=Signal::default();s.apply(&mut a,4.0);assert!((a[0]-0.19).abs()<1e-6);assert!((a[1]+0.95).abs()<1e-6);assert_eq!(s.clipped,0);assert_eq!(s.count,3);assert_eq!(s.peak,0.5);assert_eq!(s.limited_samples,3);}
+    #[test] fn loud_input_is_not_boosted(){let mut a=[1.0,-0.8,0.2];let mut s=Signal::default();s.apply(&mut a,4.0);assert_eq!(a,[1.0,-0.8,0.2]);assert_eq!(s.clipped,0);assert_eq!(s.raw_saturated,1);}
+    #[test] fn quiet_input_preserves_configured_gain(){let mut a=[0.02,-0.1];let mut s=Signal::default();s.apply(&mut a,4.0);assert!((a[1]+0.4).abs()<1e-6);assert_eq!(s.limited_samples,0);}
     #[test] fn silence_stays_silent(){let mut a=[0.0;320];let mut s=Signal::default();s.apply(&mut a,8.0);assert_eq!(a,[0.0;320]);assert_eq!(s.clipped,0);}
 }
