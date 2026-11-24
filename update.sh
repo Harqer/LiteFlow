@@ -57,13 +57,23 @@ PY
 else
   echo "Skipping optional model matrix. Live dictation still requires verification."
 fi
-# The current launcher (including its device/gain configuration) is preserved.
-# Stage and atomically replace the binary after the previous daemon stops.
+# Preserve the desktop launcher and device selection, but retire the old
+# calibration's fixed 4x boost. Keep a rollback copy of both files.
+cp -p "$launcher" "$tmp/launcher.previous"
 cp -p "$bin" "$tmp/previous"
 "$bin" quit >/dev/null 2>&1 || true
 socket="${XDG_RUNTIME_DIR:?Use your desktop login session}/liteflow-rust/control.sock"
 for _ in {1..50}; do [[ ! -S "$socket" ]] && break; sleep .1; done
 [[ ! -S "$socket" ]] || { echo "Daemon socket remains; refusing to replace binary." >&2; exit 1; }
+python3 - "$launcher" <<'PY'
+import pathlib, re, sys
+p=pathlib.Path(sys.argv[1])
+old=p.read_text()
+new=re.sub(r"""(?m)^[ \t]*(?:export[ \t]+)?LITEFLOW_GAIN=['"]?4(?:\.0+)?['"]?[ \t]*(?:#.*)?$""","export LITEFLOW_GAIN=1",old)
+if new!=old:
+    p.write_text(new)
+    print("Removed obsolete 4x software gain; using unity gain.")
+PY
 install -m 755 "$candidate" "$bin.new"
 mv -f "$bin.new" "$bin"
 nohup "$launcher" </dev/null >/dev/null 2>&1 &
@@ -78,6 +88,7 @@ done
 for _ in {1..50}; do [[ ! -S "$socket" ]] && break; sleep .1; done
 install -m 755 "$tmp/previous" "$bin.new"
 mv -f "$bin.new" "$bin"
+cp -p "$tmp/launcher.previous" "$launcher"
 nohup "$launcher" </dev/null >/dev/null 2>&1 &
 echo "New daemon did not become ready; previous binary restored." >&2
 exit 1
