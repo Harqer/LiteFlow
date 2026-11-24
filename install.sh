@@ -21,7 +21,7 @@ name=sherpa-onnx-streaming-zipformer-en-20M-2023-02-17
 data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
 model="$data/model"
 mkdir -p "$model" "$data/samples" "$HOME/.local/bin" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
-files=(encoder-epoch-99-avg-1.int8.onnx decoder-epoch-99-avg-1.int8.onnx joiner-epoch-99-avg-1.int8.onnx tokens.txt)
+files=(encoder-epoch-99-avg-1.int8.onnx decoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.int8.onnx tokens.txt)
 for f in "${files[@]}"; do
   if [[ ! -s "$model/$f" ]]; then
     curl -fL --retry 3 --connect-timeout 20 "https://huggingface.co/csukuangfj/$name/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/$f" -o "$model/$f.part"
@@ -29,7 +29,7 @@ for f in "${files[@]}"; do
   fi
 done
 # Genuine human speech fixtures, fetched only once. Failure is surfaced separately.
-for n in 0 1 2; do
+for n in 0 1; do
   if [[ ! -s "$data/samples/$n.wav" ]]; then
     if curl -fL --retry 2 --connect-timeout 20 "https://huggingface.co/csukuangfj/$name/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/test_wavs/$n.wav" -o "$data/samples/$n.wav.part"; then
       mv "$data/samples/$n.wav.part" "$data/samples/$n.wav"
