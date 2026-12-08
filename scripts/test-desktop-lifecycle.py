@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix="liteflow-desktop-") as temp:
         directory.mkdir(parents=True, mode=0o700)
     shutil.copy2(binary, bindir / "liteflow-rust")
     exe = bindir / "liteflow-rust"
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home/".config"),
+    env = dict(os.environ, XDG_CURRENT_DESKTOP="XFCE", HOME=str(home), XDG_CONFIG_HOME=str(home/".config"),
                XDG_STATE_HOME=str(home/".local/state"), XDG_RUNTIME_DIR=str(runtime),
                LITEFLOW_MODEL=str(model), LITEFLOW_AUDIO_BACKEND="pulse",
                LITEFLOW_PULSE_SOURCE="liteflow-ci-mic", LITEFLOW_THREADS="1",
