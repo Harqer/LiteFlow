@@ -6,6 +6,7 @@ on:
       - 'src/**'
       - 'Cargo*'
       - 'install.sh'
+      - 'scripts/**'
       - '.github/workflows/compact-linux.yml'
 permissions:
   contents: read
@@ -18,11 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config bzip2
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libx11-dev pkg-config bzip2 xvfb xauth xdotool xclip x11-utils
       - name: Syntax and Rust tests
         run: |
-          bash -n install.sh benchmark.sh
-          cargo test --locked --release
+          bash -n install.sh benchmark.sh scripts/liteflow-toggle scripts/liteflow-rust-daemon scripts/install-desktop-controls
+          xvfb-run -a env LITEFLOW_TEST_X11=1 cargo test --locked --release
           cargo build --locked --release
       - name: Smoke test one pinned model
         run: |
@@ -35,6 +36,8 @@ jobs:
           curl -fL --retry 3 "$base/test_wavs/0.wav" -o "$RUNNER_TEMP/speech.wav"
           LITEFLOW_MODEL="$RUNNER_TEMP/liteflow-model" target/release/liteflow-rust bench --fast "$RUNNER_TEMP/speech.wav" > smoke.jsonl
           python3 -c 'import json; rows=[json.loads(l) for l in open("smoke.jsonl")]; assert any(r.get("engine")=="parakeet-unified-en-0.6b-int8" and r.get("text","").strip() and r.get("decode_steps",0)>0 for r in rows)'
+      - name: End-to-end X11 desktop lifecycle
+        run: xvfb-run -a python3 scripts/test-desktop-lifecycle.py target/release/liteflow-rust "$RUNNER_TEMP/liteflow-model" "$RUNNER_TEMP/speech.wav"
       - uses: actions/upload-artifact@v4
         with:
           name: liteflow-parakeet-linux-x86_64
