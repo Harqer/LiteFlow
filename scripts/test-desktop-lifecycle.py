@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="liteflow-desktop-") as temp:
                XDG_STATE_HOME=str(home/".local/state"), XDG_RUNTIME_DIR=str(runtime),
                LITEFLOW_MODEL=str(model), LITEFLOW_AUDIO_BACKEND="pulse",
                LITEFLOW_PULSE_SOURCE="liteflow-ci-mic", LITEFLOW_THREADS="1",
-               LITEFLOW_NOTIFY="0", LITEFLOW_TEST_WAV=str(wav),
+               LITEFLOW_NOTIFY="1", LITEFLOW_TEST_WAV=str(wav),
                LITEFLOW_TEST_LOG=str(tmp/"notifications"), LITEFLOW_TEST_BINDING=str(tmp/"binding"),
                PATH=str(mocks)+":"+os.environ["PATH"])
     env.pop("LITEFLOW_PASTE_KEY", None)
@@ -84,7 +84,20 @@ with wave.open(os.environ["LITEFLOW_TEST_WAV"], "rb") as w:
         ready=await_state("ready",90)
         assert ready["keyboard"]=="F9" and ready["engine"]=="parakeet-unified-en-0.6b-int8"
         assert launcher.wait(timeout=15)==0
+        for _ in range(100):
+            if (tmp/"notifications").exists() and "LiteFlow ready" in (tmp/"notifications").read_text(): break
+            time.sleep(.05)
         assert "LiteFlow ready" in (tmp/"notifications").read_text()
+        windows=run("xdotool","search","--name","^LiteFlow indicator$").stdout.strip().splitlines()
+        assert len(windows)==1,windows
+        window=windows[0]
+        def position():
+            fields=dict(line.split("=",1) for line in run("xdotool","getwindowgeometry","--shell",window).stdout.splitlines() if "=" in line)
+            return int(fields["X"]),int(fields["Y"])
+        old=position()
+        run("xdotool","mousemove","--window",window,"26","26","mousedown","1","mousemove",str(old[0]-80+26),str(old[1]-80+26),"mouseup","1")
+        time.sleep(.2)
+        assert position()!=old,(old,position())
         duplicate=run(exe,"daemon",check=False)
         assert duplicate.returncode!=0 and "already running" in duplicate.stderr
         # Empty socket connection must be harmless.
@@ -107,11 +120,13 @@ with wave.open(os.environ["LITEFLOW_TEST_WAV"], "rb") as w:
         assert not any(r.get("error")=="unknown command" for r in rows)
         run(bindir/"liteflow-toggle",timeout=30)
         assert status()["state"]=="stopped"
-        assert "LiteFlow stopped" in (tmp/"notifications").read_text()
+        assert (tmp/"notifications").read_text().count("LiteFlow ready")==1
+        assert len((tmp/"notifications").read_text().splitlines())==1
+        assert run("xdotool","search","--name","^LiteFlow indicator$",check=False).returncode!=0
         assert not (runtime/"liteflow-rust/control.sock").exists()
         # A new daemon must reclaim F9 after shutdown without a stale socket.
         run(bindir/"liteflow-toggle",timeout=100)
-        assert status()["state"]=="ready"
+        await_state("ready",90)
         run(bindir/"liteflow-toggle",timeout=30)
         assert status()["state"]=="stopped"
         print("PASS: installer binding, loading, ready, duplicate lock, F9 press/release, inference, clipboard, shutdown, restart")
