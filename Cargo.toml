@@ -12,6 +12,6 @@ libc = "0.2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+incremental = false
+strip = "debuginfo"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("moonshine"))'] }
