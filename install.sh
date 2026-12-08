@@ -16,7 +16,7 @@ check_space() {
     exit 1
   fi
 }
-check_space "$data" 131072
+check_space "$data" 1048576
 packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64)
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
@@ -51,36 +51,37 @@ else
   cargo build --locked --release --jobs "$CARGO_BUILD_JOBS"
   candidate="${CARGO_TARGET_DIR:-target}/release/liteflow-rust"
 fi
-name=sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27
-revision=d1e6c30921780b8508d04b492dfb3ce8a51605d4
+name=sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming
+revision=8c3a10fb13408c7a7054f6898958bf1c64a8d6c7
 base="https://huggingface.co/csukuangfj2/$name/resolve/$revision"
-model="$data/moonshine-tiny-en-2026-02-27"
+model="$data/parakeet-unified-en-0.6b-int8"
 mkdir -p "$model" "$data/samples" "$HOME/.local/bin" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
-# Fetch only the three required files, without a second archive or model variants.
+# Download exactly one pinned model. Validate exact published byte counts;
+# keep a partially downloaded file for resumption rather than fetching twice.
 download() {
-  local remote="$1" dest="$2"
-  if [[ ! -s "$dest" ]]; then
-    rm -f -- "$dest.part"
-    if ! curl -fL --retry 3 --connect-timeout 20 "$base/$remote" -o "$dest.part"; then
-      rm -f -- "$dest.part"; return 1
-    fi
-    if [[ ! -s "$dest.part" ]]; then rm -f -- "$dest.part"; return 1; fi
-    mv -- "$dest.part" "$dest"
+  local remote="$1" dest="$2" expected="$3" actual
+  actual=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+  if [[ "$actual" == "$expected" ]]; then return 0; fi
+  actual=$(stat -c %s "$dest.part" 2>/dev/null || echo 0)
+  if (( actual > expected )); then rm -f -- "$dest.part"; actual=0; fi
+  if (( actual < expected )); then
+    curl -fL --retry 3 --connect-timeout 20 -C - "$base/$remote" -o "$dest.part"
   fi
+  [[ $(stat -c %s "$dest.part") == "$expected" ]] || { echo "Incorrect size: $remote" >&2; return 1; }
+  mv -f -- "$dest.part" "$dest"
 }
-for f in encoder_model.ort decoder_model_merged.ort tokens.txt; do
-  download "$f" "$model/$f"
-done
-download LICENSE "$model/LICENSE"
-# Reuse the existing speech fixture if present. Otherwise download only one WAV.
-download test_wavs/0.wav "$data/samples/0.wav"
+download encoder.int8.onnx "$model/encoder.int8.onnx" 654040552
+download decoder.int8.onnx "$model/decoder.int8.onnx" 7257753
+download joiner.int8.onnx "$model/joiner.int8.onnx" 1735860
+download tokens.txt "$model/tokens.txt" 8952
+download test_wavs/0.wav "$data/samples/parakeet-0.wav" 237964
 # Validate actual inference, not just loading: a real WAV must produce nonempty text.
-if [[ ! -s "$data/samples/0.wav" ]]; then echo 'Required smoke-test WAV unavailable; refusing to activate unverified installation.' >&2; exit 1; fi
-LITEFLOW_MODEL="$model" "$candidate" bench --fast "$data/samples/0.wav" | tee "$data/install-smoke.jsonl"
+if [[ ! -s "$data/samples/parakeet-0.wav" ]]; then echo 'Required smoke-test WAV unavailable; refusing to activate unverified installation.' >&2; exit 1; fi
+LITEFLOW_MODEL="$model" "$candidate" bench --fast "$data/samples/parakeet-0.wav" | tee "$data/install-smoke.jsonl"
 python3 - "$data/install-smoke.jsonl" <<'PY'
 import json, sys
 rows=[json.loads(s) for s in open(sys.argv[1]) if s.strip().startswith('{')]
-assert any(r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows), 'Speech smoke test failed'
+assert any(r.get('engine')=='parakeet-unified-en-0.6b-int8' and r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows), 'Parakeet speech smoke test failed'
 PY
 bin="$HOME/.local/bin/liteflow-rust"
 if [[ -x "$bin" ]]; then "$bin" quit >/dev/null 2>&1 || true; fi
@@ -125,7 +126,7 @@ if [[ -n ${DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]]; then
   if [[ $ready == 0 ]]; then echo 'Daemon not ready; inspect ~/.local/state/liteflow-rust/daemon.log' >&2; exit 1; fi
 fi
 printf '\nInstalled: %s\nModel: %s\nUse Ctrl+Alt+D twice (start/stop).\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
-du -sh "$model"
+printf 'Model files: 663043117 bytes (about 632 MiB)\\n'
 if [[ -d "$data/model" ]]; then
   printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"
 fi
