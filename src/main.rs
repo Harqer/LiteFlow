@@ -128,8 +128,13 @@ fn channel_index<T: Copy>(data: &[T], channels: usize, convert: &impl Fn(T)->f32
     }
     best.0
 }
-fn write_audio<T: Copy>(data: &[T], channels: usize, selected: Option<usize>, p: &mut Producer<f32>, fault: &AtomicBool, convert: impl Fn(T)->f32) {
-    let ch=channel_index(data,channels,&convert,selected);
+fn write_audio<T: Copy>(data: &[T], channels: usize, selected: &mut Option<usize>, p: &mut Producer<f32>, fault: &AtomicBool, convert: impl Fn(T)->f32) {
+    // Keep one physical channel for the entire utterance. Switching
+    // microphones frame by frame changes the waveform and can corrupt words.
+    let ch=channel_index(data,channels,&convert,*selected);
+    if selected.is_none() && data.chunks_exact(channels).any(|f| convert(f[ch]).abs()>=0.005) {
+        *selected=Some(ch);
+    }
     for frame in data.chunks_exact(channels) {
         let v=convert(frame[ch]);
         if !v.is_finite() || p.push(v).is_err() { fault.store(true, Ordering::Relaxed); break; }
@@ -321,7 +326,7 @@ impl Mic {
         config.buffer_size=cpal::BufferSize::Default;
         let rate=config.sample_rate.0 as i32; let channels=config.channels as usize;
         if rate<=0 || channels==0 { bail!("Invalid microphone configuration"); }
-        let selected=match env::var("LITEFLOW_INPUT_CHANNEL") {
+        let mut selected=match env::var("LITEFLOW_INPUT_CHANNEL") {
             Ok(s)=>{let ch=s.parse::<usize>().context("Invalid channel index")?; if ch>=channels {bail!("Input channel {ch} unavailable in {channels}-channel config");} Some(ch)},
             Err(env::VarError::NotPresent)=>None, Err(e)=>return Err(e.into()),
         };
@@ -329,9 +334,9 @@ impl Mic {
         let fault=Arc::new(AtomicBool::new(false)); let f=fault.clone(); let e=fault.clone();
         let error=move |_err:cpal::StreamError| { e.store(true,Ordering::Relaxed); };
         let stream=match supported.sample_format() {
-            cpal::SampleFormat::F32=>dev.build_input_stream(&config,move |d:&[f32],_|write_audio(d,channels,selected,&mut tx,&f,|x|x),error,None)?,
-            cpal::SampleFormat::I16=>dev.build_input_stream(&config,move |d:&[i16],_|write_audio(d,channels,selected,&mut tx,&f,|x|x as f32/32768.0),error,None)?,
-            cpal::SampleFormat::U16=>dev.build_input_stream(&config,move |d:&[u16],_|write_audio(d,channels,selected,&mut tx,&f,|x|(x as f32-32768.0)/32768.0),error,None)?,
+            cpal::SampleFormat::F32=>dev.build_input_stream(&config,move |d:&[f32],_|write_audio(d,channels,&mut selected,&mut tx,&f,|x|x),error,None)?,
+            cpal::SampleFormat::I16=>dev.build_input_stream(&config,move |d:&[i16],_|write_audio(d,channels,&mut selected,&mut tx,&f,|x|x as f32/32768.0),error,None)?,
+            cpal::SampleFormat::U16=>dev.build_input_stream(&config,move |d:&[u16],_|write_audio(d,channels,&mut selected,&mut tx,&f,|x|(x as f32-32768.0)/32768.0),error,None)?,
             fmt=>bail!("Unsupported microphone format: {:?}",fmt),
         };
         let name=dev.name().unwrap_or_else(|_|"unknown".into());
@@ -348,6 +353,7 @@ fn drain(rx: &mut Consumer<f32>, d: &mut Decode<'_>, buf: &mut Vec<f32>, all: bo
     }
     Ok(())
 }
+#[cfg(test)]
 fn format_text(raw: &str) -> String {
     let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     // The selected English model emits uppercase text. Do not lowercase mixed-case results.
@@ -618,6 +624,17 @@ fn preserves_native_punctuation_and_acronyms(){assert_eq!(format_recognition("CP
 #[cfg(test)]
 mod compact_model_tests {
     use super::*;
+    #[test]
+    fn input_channel_is_stable_after_selection() {
+        let (mut tx,mut rx)=RingBuffer::<f32>::new(8);
+        let fault=AtomicBool::new(false);
+        let mut selected=None;
+        write_audio(&[0.1f32,0.8],2,&mut selected,&mut tx,&fault,|v|v);
+        write_audio(&[0.9f32,0.2],2,&mut selected,&mut tx,&fault,|v|v);
+        assert_eq!(selected,Some(1));
+        assert_eq!(rx.pop().unwrap(),0.8);
+        assert_eq!(rx.pop().unwrap(),0.2);
+    }
     #[test]
     fn short_utterance_is_not_split() {
         assert_eq!(segment_end(&vec![0.1;16000*12],16000),16000*12);
