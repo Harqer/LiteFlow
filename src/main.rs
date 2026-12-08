@@ -410,7 +410,6 @@ impl<'a> Session<'a> {
         let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mut mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
         let d=Decode::new(r,mic.rate,t)?;
         let mut buf=Vec::with_capacity(8192); buf.append(&mut mic.initial);
-        notify("Listening — speak now", "Stop dictation to insert your text.");
         Ok(Self { mic,d,buf,target,cpu,mic_open_ms,signal:Signal::default(),gain })
     }
     fn stop(mut self, t: Instant) -> Result<Value> {
@@ -458,6 +457,7 @@ fn log(v: &Value) { eprintln!("{v}"); }
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard { fn drop(&mut self){let _=fs::remove_file(&self.0);} }
 mod keyboard;
+mod overlay;
 use std::sync::{atomic::{AtomicU8,AtomicUsize},mpsc};
 use std::os::fd::AsRawFd;
 
@@ -508,13 +508,20 @@ fn queue_request(tx:&mpsc::Sender<Request>,pending:&AtomicUsize,cmd:&str,conn:Op
     }else{true}
 }
 fn control_loop(listener:UnixListener,phase:Arc<AtomicU8>,pending:Arc<AtomicUsize>,shutdown:Arc<AtomicBool>,
-                tx:mpsc::Sender<Request>,registered:mpsc::SyncSender<Result<(),String>>){
+                tx:mpsc::Sender<Request>,registered:mpsc::SyncSender<Result<(),String>>,
+                level:Arc<AtomicU8>,feedback:Arc<AtomicU8>){
     let keys=match keyboard::Keyboard::grab(){
-        Ok(k)=>{let _=registered.send(Ok(()));k},
+        Ok(k)=>k,
         Err(e)=>{let _=registered.send(Err(e.to_string()));return;}
     };
+    let mut indicator=match overlay::Overlay::open(){
+        Ok(o)=>o,
+        Err(e)=>{let _=registered.send(Err(e.to_string()));return;}
+    };
+    let _=registered.send(Ok(()));
     let mut latch=keyboard::KeyLatch::default();
     while !shutdown.load(Ordering::Acquire){
+        indicator.tick(phase.load(Ordering::Acquire),level.load(Ordering::Relaxed),feedback.load(Ordering::Acquire));
         while let Some(pressed)=keys.next_edge(){
             latch.edge(pressed,||{
                 if phase.load(Ordering::Acquire)==READY && pending.load(Ordering::Acquire)==0{
@@ -565,14 +572,21 @@ fn daemon(threads: i32) -> Result<()> {
     let shutdown=Arc::new(AtomicBool::new(false));
     let (tx,rx)=mpsc::channel();
     let (reg_tx,reg_rx)=mpsc::sync_channel(1);
+    let level=Arc::new(AtomicU8::new(0));
+    let feedback=Arc::new(AtomicU8::new(0));
     let (cp,pp,ss)=(phase.clone(),pending.clone(),shutdown.clone());
-    let handle=thread::spawn(move||control_loop(listener,cp,pp,ss,tx,reg_tx));
+    let (cl,cf)=(level.clone(),feedback.clone());
+    let handle=thread::spawn(move||control_loop(listener,cp,pp,ss,tx,reg_tx,cl,cf));
     let _control=ControlGuard{shutdown,handle:Some(handle)};
     reg_rx.recv().context("Keyboard thread stopped")?.map_err(|e|anyhow!(e))?;
     let t=Instant::now();let r=recognizer(threads)?;
+    log(&json!({"event":"model_loaded","model_load_ms":ms(t.elapsed())}));
+    let warm=Instant::now();
     warm_recognizer(&r);
+    log(&json!({"event":"model_warmed","warmup_ms":ms(warm.elapsed())}));
     phase.store(READY,Ordering::Release);
     log(&json!({"event":"ready","state":"ready","keyboard":"F9","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
+    notify("LiteFlow ready","Hold F9 to dictate; release to paste.");
     let mut active:Option<Session<'_>>=None;
     loop{
         match rx.try_recv(){
@@ -591,6 +605,7 @@ fn daemon(threads: i32) -> Result<()> {
                         if start{
                             if active.is_some(){json!({"status":"already_recording"})}
                             else{
+                                feedback.store(0,Ordering::Release);level.store(0,Ordering::Relaxed);
                                 match Session::start(&r,at){
                                     Ok(s)=>{active=Some(s);phase.store(RECORDING,Ordering::Release);json!({"status":"recording","start_ms":ms(at.elapsed())})},
                                     Err(e)=>{phase.store(READY,Ordering::Release);json!({"status":"error","error":e.to_string()})}
@@ -600,7 +615,7 @@ fn daemon(threads: i32) -> Result<()> {
                             match active.take(){
                                 Some(s)=>{
                                     phase.store(TRANSCRIBING,Ordering::Release);
-                                    notify("Transcribing","Processing locally with Parakeet.");
+                                    level.store(0,Ordering::Relaxed);
                                     let v=match s.stop(at){Ok(m)=>{log(&m);m},Err(e)=>json!({"status":"error","error":e.to_string()})};
                                     phase.store(READY,Ordering::Release);v
                                 },
@@ -610,10 +625,10 @@ fn daemon(threads: i32) -> Result<()> {
                     },
                     _=>json!({"status":"error","error":"unknown command"})
                 };
-                if result["status"]=="error"{log(&result);notify("Dictation failed",result["error"].as_str().unwrap_or("Check LiteFlow log."));}
-                if result["status"]=="empty"{notify("No speech recognized","Check microphone input. No text inserted.");}
+                if result["status"]=="error"{log(&result);feedback.store(1,Ordering::Release);}
+                if result["status"]=="empty"{feedback.store(1,Ordering::Release);}
                 if matches!(result["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){
-                    notify("Transcript copied","Automatic insertion was not dispatched. Paste manually.");
+                    feedback.store(2,Ordering::Release);
                 }
                 reply(conn,&result);
                 pending.fetch_sub(1,Ordering::AcqRel);
@@ -621,11 +636,23 @@ fn daemon(threads: i32) -> Result<()> {
             Err(mpsc::TryRecvError::Empty)=>{},
             Err(mpsc::TryRecvError::Disconnected)=>bail!("Desktop control thread stopped")
         }
-        let capture_error=active.as_mut().and_then(|s|drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain).err());
+        let capture_error=active.as_mut().and_then(|s|{
+            let old_count=s.signal.count;
+            let old_energy=s.signal.sum_sq;
+            let result=drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain);
+            let count=s.signal.count-old_count;
+            if count>0{
+                let rms=((s.signal.sum_sq-old_energy).max(0.0)/count as f64).sqrt();
+                // Visual gain only; never changes the audio supplied to Parakeet.
+                let magnitude=(rms*4.0*255.0).clamp(0.0,255.0) as u8;
+                level.store(magnitude,Ordering::Relaxed);
+            }
+            result.err()
+        });
         if let Some(e)=capture_error{
             active=None;phase.store(READY,Ordering::Release);
             log(&json!({"status":"error","error":e.to_string(),"engine":engine_name()}));
-            notify("Dictation failed","Audio capture failed; no text inserted.");
+            feedback.store(1,Ordering::Release);
         }
         thread::sleep(Duration::from_millis(if active.is_some(){4}else{8}));
     }
