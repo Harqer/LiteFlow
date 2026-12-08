@@ -27,16 +27,14 @@ def is_f8(bindings):
 def configure(command):
     command = shlex.quote(command)
     slots = value(run("get", ROOT, "custom-list"))
-    existing = None
+    owned = []
     for slot in slots:
         if slot == "__dummy__":
             continue
         binding = value(run("get", schema(slot), "binding"))
         current = value(run("get", schema(slot), "command"))
         if current == command:
-            if existing is not None and is_f8(binding):
-                raise RuntimeError("Multiple LiteFlow F8 bindings; remove the duplicate in Keyboard settings.")
-            existing = slot
+            owned.append((slot, is_f8(binding)))
         elif is_f8(binding):
             raise RuntimeError("F8 already belongs to " + current)
     # Check Cinnamon's built-in keybindings too.
@@ -50,7 +48,10 @@ def configure(command):
             continue
         if isinstance(bindings, list) and is_f8(bindings):
             raise RuntimeError("F8 already belongs to " + parts[0] + " " + parts[1])
-    slot = existing
+    active = [slot for slot, has_f8 in owned if has_f8]
+    if len(active) > 1:
+        raise RuntimeError("Multiple LiteFlow F8 bindings; remove the duplicate in Keyboard settings.")
+    slot = active[0] if active else (owned[0][0] if owned else None)
     if slot is None:
         slot = next("custom" + str(i) for i in range(len(slots)+1) if "custom" + str(i) not in slots)
     key = schema(slot)
