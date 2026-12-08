@@ -49,14 +49,14 @@ class InstallerDispatchTests(unittest.TestCase):
             source=Path(__file__).parent
             shutil.copy2(source/"install-desktop-controls",scripts)
             for filename in ("liteflow-toggle","liteflow-rust-daemon"):
-                (scripts/filename).write_text("#!/bin/sh\\n")
+                (scripts/filename).write_text("#!/bin/sh\n")
             (scripts/"configure-cinnamon-shortcut.py").write_text(
-                "import sys\\nprint('Cinnamon backend:', sys.argv[1])\\n")
+                "import sys\nprint('Cinnamon backend:', sys.argv[1])\n")
             mocks=root/"mocks"
             mocks.mkdir()
             for name,content in (
-                ("xfconf-query","#!/bin/sh\\necho 'Wrong desktop backend' >&2\\nexit 99\\n"),
-                ("pgrep","#!/bin/sh\\nexit 1\\n")):
+                ("xfconf-query","#!/bin/sh\necho 'Wrong desktop backend' >&2\nexit 99\n"),
+                ("pgrep","#!/bin/sh\nexit 1\n")):
                 p=mocks/name
                 p.write_text(content)
                 p.chmod(0o755)
