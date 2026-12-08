@@ -77,7 +77,7 @@ Replace RUN_ID with the successful run ID. Artifacts expire after three days. Th
 | F9 (release) | Transcribe locally and paste. |
 | F8 again | Stop LiteFlow and release model memory and the F9 grab. |
 
-F9 is registered natively by the Rust daemon, not by an external executable. It is available only while LiteFlow is running. Startup verifies both the model and X11 key grab before notifying readiness. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is transcribing, the F8 launcher reports busy rather than dropping the result.
+F9 is registered natively by the Rust daemon, not by an external executable. It is available only while LiteFlow is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
 
 To check the current state or control the daemon manually:
 
@@ -106,7 +106,7 @@ Status reports loading, ready (idle), recording, transcribing, stopping or stopp
 
 ```text
 XFCE F8 -> launcher -> persistent Rust daemon
-    -> X11 F9 key grab / local Unix socket control thread
+    -> X11 F9 key grab / local Unix socket control thread / native X11 indicator
     -> single model/audio worker
     -> PulseAudio / PipeWire capture (CPAL fallback)
     -> Bounded SPSC ring buffer -> stable channel selection / gain
