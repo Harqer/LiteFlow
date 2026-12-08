@@ -3,8 +3,30 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then echo 'Installer targets x86_64 Linux.' >&2; exit 1; fi
 if [[ $EUID == 0 ]]; then echo 'Run as your desktop user, not root.' >&2; exit 1; fi
-sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libasound2-dev curl ca-certificates bzip2 xclip xdotool python3
+# Fail early instead of filling the home partition with compiler artifacts.
+# This is a conservative floor, not a guarantee of total build size.
+data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
+mkdir -p "$data"
+check_space() {
+  local path="$1" required="$2" available
+  mkdir -p "$path"
+  available=$(df -Pk "$path" | awk 'END {print $4}')
+  if [[ ! "$available" =~ ^[0-9]+$ ]] || (( available < required )); then
+    printf 'Insufficient free space at %s (need at least %s KiB). No installation performed.\n' "$path" "$required" >&2
+    exit 1
+  fi
+}
+check_space "$data" 131072
+check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
+check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
+missing=()
+for pkg in build-essential pkg-config libasound2-dev curl ca-certificates bzip2 xclip xdotool python3 pulseaudio-utils libnotify-bin; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then missing+=("$pkg"); fi
+done
+if (( ${#missing[@]} )); then
+  sudo apt-get update
+  sudo apt-get install --no-install-recommends -y "${missing[@]}"
+fi
 if ! command -v cargo >/dev/null; then
   if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
 fi
@@ -14,31 +36,36 @@ if ! command -v cargo >/dev/null; then
 fi
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
+export CARGO_INCREMENTAL=0
 # Compile & run source tests before replacing a working installation.
-cargo test --release --jobs "$CARGO_BUILD_JOBS"
-cargo build --release --jobs "$CARGO_BUILD_JOBS"
-name=sherpa-onnx-streaming-zipformer-en-20M-2023-02-17
-data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
-model="$data/model"
+cargo test --locked --release --jobs "$CARGO_BUILD_JOBS"
+cargo build --locked --release --jobs "$CARGO_BUILD_JOBS"
+name=sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27
+revision=d1e6c30921780b8508d04b492dfb3ce8a51605d4
+base="https://huggingface.co/csukuangfj2/$name/resolve/$revision"
+model="$data/moonshine-tiny-en-2026-02-27"
 mkdir -p "$model" "$data/samples" "$HOME/.local/bin" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
-files=(encoder-epoch-99-avg-1.int8.onnx decoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.int8.onnx tokens.txt)
-for f in "${files[@]}"; do
-  if [[ ! -s "$model/$f" ]]; then
-    curl -fL --retry 3 --connect-timeout 20 "https://huggingface.co/csukuangfj/$name/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/$f" -o "$model/$f.part"
-    mv "$model/$f.part" "$model/$f"
+# Fetch only the three required files, without a second archive or model variants.
+download() {
+  local remote="$1" dest="$2"
+  if [[ ! -s "$dest" ]]; then
+    rm -f -- "$dest.part"
+    if ! curl -fL --retry 3 --connect-timeout 20 "$base/$remote" -o "$dest.part"; then
+      rm -f -- "$dest.part"; return 1
+    fi
+    if [[ ! -s "$dest.part" ]]; then rm -f -- "$dest.part"; return 1; fi
+    mv -- "$dest.part" "$dest"
   fi
+}
+for f in encoder_model.ort decoder_model_merged.ort tokens.txt; do
+  download "$f" "$model/$f"
 done
-# Genuine human speech fixtures, fetched only once. Failure is surfaced separately.
-for n in 0 1; do
-  if [[ ! -s "$data/samples/$n.wav" ]]; then
-    if curl -fL --retry 2 --connect-timeout 20 "https://huggingface.co/csukuangfj/$name/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/test_wavs/$n.wav" -o "$data/samples/$n.wav.part"; then
-      mv "$data/samples/$n.wav.part" "$data/samples/$n.wav"
-    else rm -f "$data/samples/$n.wav.part"; echo "Optional sample $n unavailable" >&2; fi
-  fi
-done
+download LICENSE "$model/LICENSE"
+# Reuse the existing speech fixture if present. Otherwise download only one WAV.
+download test_wavs/0.wav "$data/samples/0.wav"
 # Validate actual inference, not just loading: a real WAV must produce nonempty text.
 if [[ ! -s "$data/samples/0.wav" ]]; then echo 'Required smoke-test WAV unavailable; refusing to activate unverified installation.' >&2; exit 1; fi
-LITEFLOW_MODEL="$model" target/release/liteflow-rust bench --fast "$data/samples/0.wav" | tee "$data/install-smoke.jsonl"
+LITEFLOW_MODEL="$model" "${CARGO_TARGET_DIR:-target}/release/liteflow-rust" bench --fast "$data/samples/0.wav" | tee "$data/install-smoke.jsonl"
 python3 - "$data/install-smoke.jsonl" <<'PY'
 import json, sys
 rows=[json.loads(s) for s in open(sys.argv[1]) if s.strip().startswith('{')]
@@ -46,7 +73,8 @@ assert any(r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows)
 PY
 bin="$HOME/.local/bin/liteflow-rust"
 if [[ -x "$bin" ]]; then "$bin" quit >/dev/null 2>&1 || true; fi
-install -m 755 target/release/liteflow-rust "$bin"
+install -m 755 "${CARGO_TARGET_DIR:-target}/release/liteflow-rust" "$bin.new"
+mv -f -- "$bin.new" "$bin"
 install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
 # XFCE starts this shell script once per login. It does not open the mic until requested.
@@ -85,4 +113,9 @@ if [[ -n ${DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]]; then
   for _ in {1..15}; do if "$bin" status; then ready=1; break; fi; sleep 1; done
   if [[ $ready == 0 ]]; then echo 'Daemon not ready; inspect ~/.local/state/liteflow-rust/daemon.log' >&2; exit 1; fi
 fi
-printf '\nInstalled: %s\nUse Ctrl+Alt+D twice (start/stop).\nBenchmark: %s\n' "$bin" "$HOME/.local/bin/liteflow-rust-benchmark"
+printf '\nInstalled: %s\nModel: %s\nUse Ctrl+Alt+D twice (start/stop).\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
+du -sh "$model"
+if [[ -d "$data/model" ]]; then
+  printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"
+fi
+printf 'Build artifacts remain in %s; remove only this project build output with cargo clean after successful desktop verification if desired.\n' "${CARGO_TARGET_DIR:-$PWD/target}"
