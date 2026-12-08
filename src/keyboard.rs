@@ -85,6 +85,7 @@ impl Drop for Keyboard {
 #[derive(Default)]
 pub struct KeyLatch { down:bool, accepted:bool }
 impl KeyLatch {
+    pub fn owns_recording(&self)->bool { self.down && self.accepted }
     // A repeated press never starts a second recording. Release only stops a
     // recording for which this physical press successfully queued a start.
     pub fn edge(&mut self,pressed:bool,mut start:impl FnMut()->bool,mut stop:impl FnMut()){
