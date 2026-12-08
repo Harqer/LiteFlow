@@ -23,6 +23,7 @@ jobs:
       - name: Syntax and Rust tests
         run: |
           bash -n install.sh benchmark.sh scripts/liteflow-toggle scripts/liteflow-rust-daemon scripts/install-desktop-controls
+          python3 scripts/test-cinnamon-shortcut.py
           xvfb-run -a env LITEFLOW_TEST_X11=1 cargo test --locked --release
           cargo build --locked --release
       - name: Smoke test one pinned model
