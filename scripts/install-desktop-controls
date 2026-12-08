@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Install controls for the integrated F9 daemon. No model download or build.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+bin="$HOME/.local/bin"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
+mkdir -p "$bin" "$state"
+chmod 700 "$state"
+desktop="${XDG_CURRENT_DESKTOP:-}"
+desktop="${desktop,,}"
+if [[ -z ${DISPLAY:-} ]]; then
+    echo "Run this script from your X11 desktop session." >&2
+    exit 1
+fi
+if [[ "$desktop" == *cinnamon* ]]; then
+    python3 configure-cinnamon-shortcut.py "$bin/liteflow-toggle"
+elif [[ "$desktop" == *xfce* ]] && command -v xfconf-query >/dev/null; then
+    prop='/commands/custom/F8'
+    existing=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
+    if [[ -n "$existing" && "$existing" != "$bin/liteflow-toggle" ]]; then
+        echo "F8 belongs to another application: $existing. Free F8 in XFCE settings, then rerun this script." >&2
+        exit 1
+    fi
+else
+    echo "Unsupported desktop shortcut backend: $desktop" >&2
+    exit 1
+fi
+# Retire only the old LiteFlow listener, not unrelated keyboard applications.
+while read -r pid; do
+    [[ -r /proc/$pid/cmdline ]] || continue
+    args=()
+    mapfile -d '' -t args < "/proc/$pid/cmdline" || continue
+    if [[ ${args[0]:-} == "$bin/liteflow-ptt" && ${args[1]:-} == F9 && ${args[2]:-} == "$bin/liteflow-rust" ]]; then
+        kill "$pid" 2>/dev/null || true
+        for ((i=0;i<40;i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Old F9 listener did not exit: $pid" >&2; exit 1
+        fi
+    fi
+done < <(pgrep -u "$UID" -x liteflow-ptt || true)
+# Preserve old autostart files as backups rather than leave a second F9 owner.
+if [[ -d "$config/autostart" ]]; then
+    mkdir -p "$state/legacy-autostart"
+    for entry in "$config/autostart/"*.desktop; do
+        [[ -f "$entry" ]] || continue
+        if [[ "$(basename "$entry")" == liteflow-rust.desktop ]] ||
+           grep -E '^Exec=' "$entry" | grep -Fq "$bin/liteflow-ptt" ||
+           grep -Eq '^Exec=liteflow-ptt([[:space:]]|$)' "$entry"; then
+            mv -- "$entry" "$state/legacy-autostart/$(basename "$entry").$(date +%s)"
+        fi
+    done
+fi
+install -m 755 liteflow-toggle "$bin/liteflow-toggle"
+install -m 755 liteflow-rust-daemon "$bin/liteflow-rust-daemon"
+if [[ "$desktop" == *cinnamon* ]]; then
+    : # Cinnamon binding was configured and verified above.
+elif [[ "$desktop" == *xfce* ]]; then
+    if [[ -z "$existing" ]]; then
+        xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$bin/liteflow-toggle"
+    fi
+    [[ $(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop") == "$bin/liteflow-toggle" ]] || {
+        echo "F8 registration could not be verified." >&2; exit 1;
+    }
+    echo 'F8 configured. F9 is registered by the daemon at startup.'
+else
+    echo "No supported desktop shortcut backend detected. Bind F8 to $bin/liteflow-toggle in your desktop settings." >&2
+    exit 1
+fi

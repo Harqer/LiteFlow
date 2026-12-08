@@ -17,11 +17,11 @@ check_space() {
   fi
 }
 check_space "$data" 1048576
-packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64)
+packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64 libx11-6 libxext6 x11-utils util-linux procps)
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
   check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
-  packages+=(build-essential pkg-config libasound2-dev bzip2)
+  packages+=(build-essential pkg-config libasound2-dev libx11-dev libxext-dev bzip2)
 else
   [[ -f "$LITEFLOW_PREBUILT" && -x "$LITEFLOW_PREBUILT" ]] || { echo 'LITEFLOW_PREBUILT must be an executable from a trusted build.' >&2; exit 1; }
 fi
@@ -84,48 +84,25 @@ rows=[json.loads(s) for s in open(sys.argv[1]) if s.strip().startswith('{')]
 assert any(r.get('engine')=='parakeet-unified-en-0.6b-int8' and r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows), 'Parakeet speech smoke test failed'
 PY
 bin="$HOME/.local/bin/liteflow-rust"
-if [[ -x "$bin" ]]; then "$bin" quit >/dev/null 2>&1 || true; fi
+# Stop the previous daemon before replacing its executable; never kill unrelated processes.
+if [[ -x "$bin" ]] && pgrep -u "$UID" -x liteflow-rust >/dev/null; then
+    if ! timeout 15s "$bin" quit >/dev/null 2>&1; then
+        echo "Previous daemon busy or unavailable. Stop it, then rerun install." >&2; exit 1
+    fi
+    for ((i=0;i<150;i++)); do
+        pgrep -u "$UID" -x liteflow-rust >/dev/null || break
+        sleep 0.1
+    done
+    if pgrep -u "$UID" -x liteflow-rust >/dev/null; then
+        echo "Previous daemon did not exit. No executable replaced." >&2; exit 1
+    fi
+fi
+bash scripts/install-desktop-controls
 install -m 755 "$candidate" "$bin.new"
 mv -f -- "$bin.new" "$bin"
 install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
-# XFCE starts this shell script once per login. It does not open the mic until requested.
-cat > "$HOME/.local/bin/liteflow-rust-daemon" <<'LAUNCH'
-#!/usr/bin/env bash
-set -eu
-state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
-mkdir -p "$state"
-chmod 700 "$state"
-umask 077
-exec "$HOME/.local/bin/liteflow-rust" daemon >> "$state/daemon.log" 2>&1
-LAUNCH
-chmod 755 "$HOME/.local/bin/liteflow-rust-daemon"
-cat > "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/liteflow-rust.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=LiteFlow Rust Dictation
-Exec="$HOME/.local/bin/liteflow-rust-daemon"
-Terminal=false
-X-GNOME-Autostart-enabled=true
-DESKTOP
-# Don't overwrite an existing shortcut (including LiteFlow v1).
-if command -v xfconf-query >/dev/null && [[ -n ${DISPLAY:-} ]]; then
-  prop='/commands/custom/<Primary><Alt>d'
-  existing=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
-  if [[ -z "$existing" ]]; then
-    xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$bin toggle" || echo 'Set Ctrl+Alt+D manually in XFCE Keyboard > Application Shortcuts.'
-  elif [[ "$existing" != "$bin toggle" ]]; then
-    echo "Ctrl+Alt+D already assigned; set a different shortcut to $bin toggle manually."
-  fi
-fi
-if [[ -n ${DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]]; then
-  nohup "$HOME/.local/bin/liteflow-rust-daemon" </dev/null >/dev/null 2>&1 &
-  # The client status request waits until model initialization completes.
-  ready=0
-  for _ in {1..15}; do if "$bin" status; then ready=1; break; fi; sleep 1; done
-  if [[ $ready == 0 ]]; then echo 'Daemon not ready; inspect ~/.local/state/liteflow-rust/daemon.log' >&2; exit 1; fi
-fi
-printf '\nInstalled: %s\nModel: %s\nUse Ctrl+Alt+D twice (start/stop).\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
+printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
 printf 'Model files: 663043117 bytes (about 632 MiB)\\n'
 if [[ -d "$data/model" ]]; then
   printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"

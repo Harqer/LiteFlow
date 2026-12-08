@@ -1,6 +1,6 @@
 # LiteFlow — Private, Offline AI Voice Dictation for Linux
 
-**Speak anywhere you type.** LiteFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
+LiteFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
 
 Unlike a hosted speech recognition API, LiteFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
 
@@ -47,134 +47,50 @@ Speech recognition      PASS (nonempty transcript)
 
 A subsequent running-daemon status check reported approximately 795 MiB resident memory and 3.57 ms control-socket round-trip time. Socket latency is not transcription latency. The daemon keeps the model resident to avoid repeating cold initialization. The single-clip smoke test does not establish WER or a typical/p95 response time. Two-thread performance and accuracy on diverse live dictation remain to be measured.
 
-## Install LiteFlow
+## Install
 
-The Parakeet implementation currently lives on [feat/parakeet-unified](https://github.com/Harqer/LiteFlow/tree/feat/parakeet-unified) ([PR #2](https://github.com/Harqer/LiteFlow/pull/2)). You need access to the repository, an X11 desktop, and Git. A prebuilt install also needs the authenticated GitHub CLI (`gh`). Run as a normal desktop user; the installer uses sudo only for missing system dependencies.
+Linux x86-64, X11, XFCE. Run as your desktop user (sudo is only used for missing apt dependencies).
 
 ```bash
-git clone --branch feat/parakeet-unified https://github.com/Harqer/LiteFlow.git
+git clone https://github.com/Harqer/LiteFlow.git
 cd LiteFlow
+bash install.sh
 ```
 
-Already have a checkout? From that directory:
+For a source build, install stable Rust via [rustup](https://rustup.rs/) first. To avoid a local compilation, download the `liteflow-parakeet-linux-x86_64` artifact from a successful **matching revision** of the [Linux build](https://github.com/Harqer/LiteFlow/actions), then:
 
 ```bash
-git fetch origin feat/parakeet-unified
-git switch feat/parakeet-unified
-git pull --ff-only
-```
-
-### Option A: Prebuilt executable (recommended)
-
-The [verified Linux CI run](https://github.com/Harqer/LiteFlow/actions/runs/48143527116) passed Rust tests, compilation and a real Parakeet inference smoke test. Use its executable to avoid large local Cargo build caches:
-
-```bash
-gh run download 48143527116 -R Harqer/LiteFlow \
+gh run download RUN_ID -R Harqer/LiteFlow \
   -n liteflow-parakeet-linux-x86_64 -D prebuilt
 chmod +x prebuilt/liteflow-rust
 LITEFLOW_PREBUILT="$PWD/prebuilt/liteflow-rust" bash install.sh
 ```
 
-CI artifacts have a three-day retention period. If this artifact expires, use a newer successful Parakeet build matching your checkout or build from source below. Do not use an unrelated executable.
+Replace RUN_ID with the successful run ID. Artifacts expire after three days. The installer reuses existing model files of the expected sizes, smoke-tests inference, installs the executable and launchers, migrates the old F9 listener, and registers F8. It does not start the model at login. If F8 already belongs to another application, the installer reports the conflict rather than silently replacing that binding.
 
-### Option B: Build from source
+## Keyboard controls
 
-Install stable Rust via [rustup](https://rustup.rs/) if needed. Then:
+| Key | Action |
+|---|---|
+| F8 | Start LiteFlow and load Parakeet; wait for the ready notification. |
+| F9 (hold) | Record into the currently focused application. |
+| F9 (release) | Transcribe locally and paste. |
+| F8 again | Stop LiteFlow and release model memory and the F9 grab. |
 
-```bash
-CARGO_BUILD_JOBS=2 bash install.sh
-```
+F9 is registered natively by the Rust daemon, not by an external executable. It is available only while LiteFlow is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
 
-The installer checks disk space, installs missing dependencies, runs locked Rust tests and compiles the release executable. Both installation paths download the same four pinned files directly, resume incomplete transfers, verify expected byte sizes and run a real speech smoke test before replacing the executable. Model weights total 663,043,117 bytes (632.3 MiB); the executable, test WAV and dependencies use additional space. No alternative models are downloaded. Source builds require substantially more temporary space.
-
-## Start, stop and use voice dictation
-
-### Start the application
-
-The installer attempts to start LiteFlow and enables XFCE login autostart. Check the current daemon before launching a second instance:
+To check the current state or control the daemon manually:
 
 ```bash
 ~/.local/bin/liteflow-rust status
-```
-
-If it is not running, start it once:
-
-```bash
-LITEFLOW_THREADS=2 nohup ~/.local/bin/liteflow-rust-daemon >/dev/null 2>&1 &
-```
-
-Check the latest log until a new readiness event appears; Ctrl+C exits only the log viewer:
-
-```bash
-tail -n 5 -f ~/.local/state/liteflow-rust/daemon.log
-```
-
-Then run `~/.local/bin/liteflow-rust status`. A healthy daemon reports `"status":"idle"` and `"engine":"parakeet-unified-en-0.6b-int8"`. Two threads are a configurable starting point, not a measured optimum; default is one.
-
-### Dictate into any compatible X11 text editor or application
-
-1. Focus the text field where you want your words inserted.
-2. Press **Ctrl+Alt+D** to start recording (the installer attempts to register this XFCE shortcut).
-3. Speak naturally.
-4. Press **Ctrl+Alt+D** again to transcribe and paste the result.
-
-On an existing installation with the separately configured `liteflow-ptt` global listener, **hold F9, speak, release F9** instead. This listener is not bundled by the current Parakeet installer; a fresh install uses the toggle shortcut above. To configure F9 as a toggle on a fresh XFCE install, use Keyboard > Application Shortcuts and assign the absolute path of `~/.local/bin/liteflow-rust` followed by `toggle`. Avoid binding both toggle and push-to-talk to the same key.
-
-### Stop the application and release model memory
-
-```bash
-~/.local/bin/liteflow-rust quit
-```
-
-### Optional F8 start/stop shortcut (XFCE)
-
-Create a local launcher. This is an optional user setup step, not a bundled command:
-
-```bash
-cat > ~/.local/bin/liteflow-toggle <<'EOF'
-#!/usr/bin/env bash
-bin="$HOME/.local/bin/liteflow-rust"
-if pgrep -u "$UID" -x liteflow-rust >/dev/null; then
-    "$bin" quit >/dev/null 2>&1 &&
-        notify-send "LiteFlow" "Dictation stopped"
-else
-    notify-send "LiteFlow" "Loading Parakeet..."
-    LITEFLOW_THREADS=2 nohup "$HOME/.local/bin/liteflow-rust-daemon" </dev/null >/dev/null 2>&1 &
-fi
-EOF
-chmod +x ~/.local/bin/liteflow-toggle
-
-# Inspect the key first; don't overwrite another application's shortcut.
-xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/F8
-```
-
-If F8 is unassigned, register it:
-
-```bash
-xfconf-query -c xfce4-keyboard-shortcuts \
-  -p /commands/custom/F8 -n -t string \
-  -s "$HOME/.local/bin/liteflow-toggle"
-```
-
-If F8 is already assigned, choose another key in XFCE Settings. Press once to load, wait for readiness, and press again when idle to unload. Avoid repeated presses during initialization or inference. For manual startup only, disable login autostart:
-
-```bash
-rm -f ~/.config/autostart/liteflow-rust.desktop
-```
-
-### Terminal controls
-
-```bash
-~/.local/bin/liteflow-rust status
-~/.local/bin/liteflow-rust toggle
+~/.local/bin/liteflow-toggle
 ~/.local/bin/liteflow-rust start
 ~/.local/bin/liteflow-rust stop
 ~/.local/bin/liteflow-rust cancel
-~/.local/bin/liteflow-rust devices
 ~/.local/bin/liteflow-rust quit
 ```
 
-Use global shortcuts for dictation into another application: manual start captures the currently focused window, and switching windows before stop causes clipboard-only output.
+Status reports loading, ready (idle), recording, transcribing, stopping or stopped. The optional Ctrl+Alt+D recording toggle from an older installation can coexist, but cannot interrupt a recording owned by F9. No terminal is needed for normal operation.
 
 ## Privacy and security
 
@@ -189,8 +105,9 @@ Use global shortcuts for dictation into another application: manual start captur
 ## Developer architecture: how local voice-to-text works
 
 ```text
-Global shortcut / CLI
-    -> Local Unix socket -> persistent Rust daemon
+XFCE F8 -> launcher -> persistent Rust daemon
+    -> X11 F9 key grab / local Unix socket control thread / native X11 indicator
+    -> single model/audio worker
     -> PulseAudio / PipeWire capture (CPAL fallback)
     -> Bounded SPSC ring buffer -> stable channel selection / gain
     -> In-memory utterance -> quiet-boundary segmentation if needed
@@ -232,7 +149,7 @@ tail -n 20 ~/.local/state/liteflow-rust/daemon.log
 pactl get-source-volume @DEFAULT_SOURCE@
 ```
 
-If installation reports a readiness failure after successful inference, inspect the daemon status and log before launching again. A duplicate-daemon error may mean another instance already owns the control socket. Do not delete a live socket or redownload model weights unnecessarily. This startup race has been observed and is not yet fixed in the application.
+If installation reports a readiness failure after successful inference, inspect the daemon status and log before launching again. A duplicate-daemon error means the daemon ownership lock or an older live socket is in use. Do not remove a live socket or redownload model weights. The current daemon uses a lifetime lock and releases the X11 grab when it exits. If F9 is already grabbed by another app, startup fails explicitly.
 
 If recognition is poor, check the selected microphone and input saturation; distorted audio cannot be recovered merely by switching models. `liteflow-rust probe 7` tests the microphone locally and prints recognized text. Use explicit audio source/channel settings when needed (see `src/main.rs`: `LITEFLOW_AUDIO_BACKEND`, `LITEFLOW_PULSE_SOURCE`, `LITEFLOW_PULSE_CHANNEL`, `LITEFLOW_INPUT_DEVICE`, `LITEFLOW_INPUT_CHANNEL`, `LITEFLOW_GAIN`).
 

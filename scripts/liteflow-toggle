@@ -1,48 +1,49 @@
 #!/usr/bin/env bash
-
+# F8: start/stop the model and its integrated F9 keyboard grab.
+set -euo pipefail
 bin="$HOME/.local/bin/liteflow-rust"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
-
-mkdir -p "$state"
+runtime="${XDG_RUNTIME_DIR:?Run inside your desktop session}/liteflow-rust"
+umask 077
+mkdir -p "$state" "$runtime"
+chmod 700 "$state" "$runtime"
 exec 9>"$state/toggle.lock"
 flock -n 9 || exit 0
-
-if pgrep -u "$UID" -f "^$bin daemon$" >/dev/null; then
-    if timeout 90s "$bin" quit >/dev/null 2>&1; then
-        notify-send "LiteFlow" "Stopped"
+notify() {
+    notify-send -a LiteFlow "$@" || printf 'Notification failed: %s\n' "$*" >> "$state/launcher.log"
+}
+status() { timeout 3s "$bin" status 2>/dev/null; }
+# The daemon holds this lock until its model and X11 connection are released.
+exec 8>"$runtime/daemon.lock"
+if ! flock -n 8; then
+    current=$(status || true)
+    if [[ "$current" == *'"state":"loading"'* || "$current" == *'"state":"transcribing"'* || "$current" == *'"state":"stopping"'* ]]; then
+        # The overlay already displays this busy state.
+        exit 0
+    fi
+    if timeout 10s "$bin" quit >/dev/null 2>>"$state/launcher.log" && flock -w 15 8; then
+        : # Overlay disappears after verified shutdown.
     else
-        notify-send "LiteFlow" "Unable to stop daemon"
+        notify -u critical "LiteFlow" "Shutdown not confirmed; see launcher.log."
+        exit 1
     fi
-    exit
+    exit 0
+fi
+flock -u 8
+# Never attempt to launch over a legacy daemon that does not use our lock.
+if current=$(status) && [[ "$current" != *'"state":"stopped"'* ]]; then
+    notify -u critical "LiteFlow" "Older daemon active; finish the desktop upgrade first."
+    exit 1
 fi
 
-notify-send "LiteFlow" "Loading Parakeet..."
-
-LITEFLOW_THREADS=2 setsid -f \
-    "$HOME/.local/bin/liteflow-rust-daemon" \
-    </dev/null >/dev/null 2>&1 9>&-
-
-socket="${XDG_RUNTIME_DIR:-/run/user/$UID}/liteflow-rust/control.sock"
-
-for ((i=0; i<100; i++)); do
-    [[ -S "$socket" ]] && break
-    sleep 0.2
+LITEFLOW_THREADS="${LITEFLOW_THREADS:-2}" setsid -f "$HOME/.local/bin/liteflow-rust-daemon" \
+    </dev/null >/dev/null 2>&1 8>&- 9>&-
+# Wait only for process ownership, not model initialization. The daemon
+# displays its own loading UI and emits exactly one readiness notification.
+for ((i=0;i<100;i++)); do
+    if ! flock -n 8; then exit 0; fi
+    flock -u 8
+    sleep 0.05
 done
-
-if result=$(timeout 90s "$bin" status 2>/dev/null) &&
-   [[ "$result" == *parakeet-unified* ]]; then
-
-    if ! pgrep -u "$UID" -f '[/]liteflow-ptt F9 ' >/dev/null; then
-        if [[ -x "$HOME/.local/bin/liteflow-ptt" ]]; then
-            setsid -f "$HOME/.local/bin/liteflow-ptt" F9 "$bin" \
-                </dev/null >/dev/null 2>&1 9>&-
-        else
-            notify-send "LiteFlow" "Model ready, but F9 listener missing"
-            exit 1
-        fi
-    fi
-
-    notify-send "LiteFlow" "Ready — hold F9 to dictate"
-else
-    notify-send -u critical "LiteFlow" "Startup failed — check daemon.log"
-fi
+notify -u critical "LiteFlow startup failed" "Check daemon.log."
+exit 1
