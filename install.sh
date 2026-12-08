@@ -17,11 +17,11 @@ check_space() {
   fi
 }
 check_space "$data" 1048576
-packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64 libx11-6 x11-utils util-linux procps)
+packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64 libx11-6 libxext6 x11-utils util-linux procps)
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
   check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
-  packages+=(build-essential pkg-config libasound2-dev libx11-dev bzip2)
+  packages+=(build-essential pkg-config libasound2-dev libx11-dev libxext-dev bzip2)
 else
   [[ -f "$LITEFLOW_PREBUILT" && -x "$LITEFLOW_PREBUILT" ]] || { echo 'LITEFLOW_PREBUILT must be an executable from a trusted build.' >&2; exit 1; }
 fi
