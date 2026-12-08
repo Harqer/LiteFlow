@@ -2,6 +2,10 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import os
+import subprocess
+import tempfile
+import shutil
 from unittest.mock import patch
 
 spec=importlib.util.spec_from_file_location("cinnamon",Path(__file__).with_name("configure-cinnamon-shortcut.py"))
@@ -36,4 +40,36 @@ class ShortcutTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"already belongs"):
                 mod.configure("/home/user/.local/bin/liteflow-toggle")
         self.assertEqual(self.writes,[])
+class InstallerDispatchTests(unittest.TestCase):
+    def test_cinnamon_with_xfce_tools_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            scripts=root/"scripts"
+            scripts.mkdir()
+            source=Path(__file__).parent
+            shutil.copy2(source/"install-desktop-controls",scripts)
+            for filename in ("liteflow-toggle","liteflow-rust-daemon"):
+                (scripts/filename).write_text("#!/bin/sh\\n")
+            (scripts/"configure-cinnamon-shortcut.py").write_text(
+                "import sys\\nprint('Cinnamon backend:', sys.argv[1])\\n")
+            mocks=root/"mocks"
+            mocks.mkdir()
+            for name,content in (
+                ("xfconf-query","#!/bin/sh\\necho 'Wrong desktop backend' >&2\\nexit 99\\n"),
+                ("pgrep","#!/bin/sh\\nexit 1\\n")):
+                p=mocks/name
+                p.write_text(content)
+                p.chmod(0o755)
+            home=root/"home"
+            home.mkdir()
+            env=dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home/".config"),
+                     XDG_STATE_HOME=str(home/".local/state"),
+                     XDG_CURRENT_DESKTOP="X-Cinnamon", DISPLAY=":99",
+                     PATH=str(mocks)+":"+os.environ["PATH"])
+            result=subprocess.run(["bash",str(scripts/"install-desktop-controls")],
+                                  env=env,text=True,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn("Cinnamon backend:",result.stdout)
+            self.assertTrue((home/".local/bin/liteflow-toggle").is_file())
+
 if __name__=="__main__": unittest.main()
