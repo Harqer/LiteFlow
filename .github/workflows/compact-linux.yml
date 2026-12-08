@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libx11-dev pkg-config bzip2 xvfb xauth xdotool xclip x11-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libx11-dev libxext-dev pkg-config bzip2 xvfb xauth xdotool xclip x11-utils
       - name: Syntax and Rust tests
         run: |
           bash -n install.sh benchmark.sh scripts/liteflow-toggle scripts/liteflow-rust-daemon scripts/install-desktop-controls
