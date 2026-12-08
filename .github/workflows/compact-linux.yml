@@ -1,4 +1,4 @@
-name: Compact Linux build
+name: Parakeet Linux build
 on:
   workflow_dispatch:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
     steps:
@@ -27,16 +27,16 @@ jobs:
       - name: Smoke test one pinned model
         run: |
           set -euo pipefail
-          base=https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27/resolve/d1e6c30921780b8508d04b492dfb3ce8a51605d4
+          base=https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming/resolve/8c3a10fb13408c7a7054f6898958bf1c64a8d6c7
           mkdir -p "$RUNNER_TEMP/liteflow-model"
-          for f in encoder_model.ort decoder_model_merged.ort tokens.txt; do
+          for f in encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx tokens.txt; do
             curl -fL --retry 3 "$base/$f" -o "$RUNNER_TEMP/liteflow-model/$f"
           done
           curl -fL --retry 3 "$base/test_wavs/0.wav" -o "$RUNNER_TEMP/speech.wav"
           LITEFLOW_MODEL="$RUNNER_TEMP/liteflow-model" target/release/liteflow-rust bench --fast "$RUNNER_TEMP/speech.wav" > smoke.jsonl
-          python3 -c 'import json; rows=[json.loads(l) for l in open("smoke.jsonl")]; assert any(r.get("text","").strip() and r.get("decode_steps",0)>0 for r in rows)'
+          python3 -c 'import json; rows=[json.loads(l) for l in open("smoke.jsonl")]; assert any(r.get("engine")=="parakeet-unified-en-0.6b-int8" and r.get("text","").strip() and r.get("decode_steps",0)>0 for r in rows)'
       - uses: actions/upload-artifact@v4
         with:
-          name: liteflow-linux-x86_64
+          name: liteflow-parakeet-linux-x86_64
           path: target/release/liteflow-rust
           retention-days: 3
