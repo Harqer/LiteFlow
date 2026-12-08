@@ -2,23 +2,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{json, Value};
-#[cfg(not(feature="moonshine"))]
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream, Wave};
-#[cfg(feature="moonshine")]
-use moonshine_rs::{Transcriber as OnlineRecognizer, TranscriberStream, ModelArch};
-#[cfg(feature="moonshine")]
-struct Wave { samples: Vec<f32> }
-#[cfg(feature="moonshine")]
-impl Wave {
-    fn read(path: &str) -> Option<Self> {
-        moonshine_rs::audio::load_audio_for_transcription(path).ok().map(|samples|Self{samples})
-    }
-    fn sample_rate(&self)->i32 {16000}
-    fn samples(&self)->&[f32] {&self.samples}
-}
-fn engine_name()-> &'static str {
-    if cfg!(feature="moonshine") {"moonshine-tiny-streaming"} else {"zipformer-20m"}
-}
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, Wave};
+fn engine_name() -> &'static str { "moonshine-tiny-en-quantized-2026-02-27" }
 use std::{env, fs, io::{Read, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000.0 }
@@ -35,118 +20,101 @@ fn mem(key: &str) -> Option<u64> {
 fn data_dir() -> Result<PathBuf> {
     Ok(env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(PathBuf::from(env::var("HOME")?).join(".local/share")).join("liteflow-rust"))
 }
-fn model_dir() -> Result<PathBuf> { Ok(env::var_os("LITEFLOW_MODEL").map(PathBuf::from).unwrap_or(data_dir()?.join("model"))) }
+fn model_dir() -> Result<PathBuf> { Ok(env::var_os("LITEFLOW_MODEL").map(PathBuf::from).unwrap_or(data_dir()?.join("moonshine-tiny-en-2026-02-27"))) }
 fn socket_path() -> Result<PathBuf> {
     let dir = PathBuf::from(env::var("XDG_RUNTIME_DIR").context("Run in your desktop login session (XDG_RUNTIME_DIR missing)")?).join("liteflow-rust");
     fs::create_dir_all(&dir)?; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir.join("control.sock"))
 }
-#[cfg(not(feature="moonshine"))]
-fn recognizer(threads: i32) -> Result<OnlineRecognizer> {
+fn recognizer(threads: i32) -> Result<OfflineRecognizer> {
     if !(1..=8).contains(&threads) { bail!("threads must be 1..8"); }
     let dir = model_dir()?;
     let file = |name: &str| -> Result<Option<String>> {
-        let p = dir.join(name); if !p.is_file() { bail!("Missing model file: {}", p.display()); }
+        let p = dir.join(name);
+        if !p.is_file() || p.metadata()?.len() == 0 { bail!("Missing model file: {}", p.display()); }
         Ok(Some(p.to_str().context("non-UTF8 path")?.to_owned()))
     };
-    let mut c = OnlineRecognizerConfig::default();
-    c.model_config.transducer.encoder = file("encoder-epoch-99-avg-1.int8.onnx")?;
-    let decoder = match env::var("LITEFLOW_DECODER").as_deref() {
-        Ok("int8") => "decoder-epoch-99-avg-1.int8.onnx",
-        Ok("fp32") | Err(_) => "decoder-epoch-99-avg-1.onnx",
-        Ok(other) => bail!("Unsupported decoder: {other}"),
-    };
-    c.model_config.transducer.decoder = file(decoder)?;
-    c.model_config.transducer.joiner = file("joiner-epoch-99-avg-1.int8.onnx")?;
+    let mut c = OfflineRecognizerConfig::default();
+    c.model_config.moonshine.encoder = file("encoder_model.ort")?;
+    c.model_config.moonshine.merged_decoder = file("decoder_model_merged.ort")?;
     c.model_config.tokens = file("tokens.txt")?;
     c.model_config.provider = Some("cpu".into());
     c.model_config.num_threads = threads;
-    c.enable_endpoint = false; // Explicit hotkey stop, not a silence timeout.
-    let method = env::var("LITEFLOW_DECODING").unwrap_or_else(|_| "greedy_search".into());
-    if !matches!(method.as_str(), "greedy_search" | "modified_beam_search") { bail!("Unsupported decoding method: {method}"); }
-    c.decoding_method = Some(method);
-    OnlineRecognizer::create(&c).context("Could not initialize Sherpa-ONNX")
+    OfflineRecognizer::create(&c).context("Could not initialize Moonshine")
 }
-#[cfg(feature="moonshine")]
-fn recognizer(_threads: i32) -> Result<OnlineRecognizer> {
-    let path=env::var_os("LITEFLOW_MOONSHINE_MODEL").map(PathBuf::from)
-        .context("Set LITEFLOW_MOONSHINE_MODEL to the installed Tiny Streaming model directory")?;
-    let r=OnlineRecognizer::from_files(&path,ModelArch::TinyStreaming,None)
-        .map_err(|e|anyhow!("Moonshine model initialization: {e}"))?;
-    if let Ok(terms)=env::var("LITEFLOW_KEYTERMS") {
-        if !terms.trim().is_empty(){r.set_keyterms(&terms).map_err(|e|anyhow!("Moonshine keyterms: {e}"))?;}
+// The offline API expects one complete waveform per stream. Bound resident audio
+// and split long utterances at quiet boundaries, never silently truncate audio.
+const MAX_RECORD_SECONDS: usize = 120;
+fn segment_end(audio: &[f32], rate: usize) -> usize {
+    let max = rate.saturating_mul(30);
+    if audio.len() <= max { return audio.len(); }
+    let frame = (rate / 50).max(1);
+    let min = rate.saturating_mul(25);
+    let mut best = (max, f64::INFINITY);
+    for end in (min..=max).step_by(frame) {
+        let energy = audio[end.saturating_sub(frame)..end].iter()
+            .map(|&v| (v as f64).powi(2)).sum::<f64>();
+        if energy <= best.1 { best = (end, energy); }
     }
-    Ok(r)
+    best.0
+}
+fn warm_recognizer(r: &OfflineRecognizer) {
+    let stream = r.create_stream();
+    stream.accept_waveform(16000, &vec![0.0; 16000]);
+    r.decode(&stream);
 }
 struct Decode<'a> {
-    r: &'a OnlineRecognizer,
-    #[cfg(not(feature="moonshine"))] stream: OnlineStream,
-    #[cfg(feature="moonshine")] stream: Option<TranscriberStream<'a>>,
-    #[cfg(feature="moonshine")] last_poll_samples: usize,
+    r: &'a OfflineRecognizer, audio: Vec<f32>, finished: bool,
     rate:i32, started:Instant, first:Option<f64>, first_audio_ms:Option<f64>, samples:usize, text:String, compute:f64, steps:usize
 }
 impl<'a> Decode<'a> {
-    fn new(r:&'a OnlineRecognizer,rate:i32,started:Instant)->Result<Self>{
-        if rate<=0 {bail!("Invalid audio sample rate");}
-        Ok(Self{
-            r,
-            #[cfg(not(feature="moonshine"))] stream:r.create_stream(),
-            #[cfg(feature="moonshine")] stream:Some(r.create_stream().map_err(|e|anyhow!("Moonshine stream start: {e}"))?),
-            #[cfg(feature="moonshine")] last_poll_samples:0,
-            rate,started,first:None,first_audio_ms:None,samples:0,text:String::new(),compute:0.0,steps:0
-        })
-    }
-    fn set_text(&mut self,text:String){
-        self.text=text.trim().to_owned();
-        if self.first.is_none() && !self.text.is_empty(){
-            self.first=Some(ms(self.started.elapsed()));
-            self.first_audio_ms=Some(self.samples as f64*1000.0/self.rate as f64);
-        }
+    fn new(r:&'a OfflineRecognizer,rate:i32,started:Instant)->Result<Self>{
+        if !(8000..=192000).contains(&rate) {bail!("Unsupported audio sample rate: {rate}");}
+        Ok(Self{r,audio:Vec::with_capacity(rate as usize*2),finished:false,
+            rate,started,first:None,first_audio_ms:None,samples:0,text:String::new(),compute:0.0,steps:0})
     }
     fn feed(&mut self,samples:&[f32])->Result<()> {
-        if samples.is_empty(){return Ok(());}
+        if self.finished {bail!("Audio already finalized");}
+        if samples.len() > self.rate as usize*MAX_RECORD_SECONDS-self.audio.len() {
+            bail!("Dictation exceeded 120 seconds; nothing was inserted. Use shorter dictations.");
+        }
+        self.audio.extend_from_slice(samples);
         self.samples+=samples.len();
-        let t=Instant::now();
-        #[cfg(not(feature="moonshine"))] {
-            self.stream.accept_waveform(self.rate,samples);self.decode();
-        }
-        #[cfg(feature="moonshine")] {
-            let stream=self.stream.as_mut().context("Moonshine stream already finalized")?;
-            stream.add_audio(samples,self.rate as u32).map_err(|e|anyhow!("Moonshine audio ingestion: {e}"))?;
-            // Poll only every 320ms, not every 20ms audio callback.
-            if self.samples-self.last_poll_samples >= (self.rate as usize*32/100).max(1) {
-                let result=stream.poll(false).map_err(|e|anyhow!("Moonshine streaming inference: {e}"))?;
-                self.steps+=1;self.last_poll_samples=self.samples;
-                self.set_text(result.text());
-            }
-        }
-        self.compute+=ms(t.elapsed());Ok(())
-    }
-    #[cfg(not(feature="moonshine"))]
-    fn decode(&mut self){
-        while self.r.is_ready(&self.stream){
-            self.r.decode(&self.stream);self.steps+=1;
-            if let Some(result)=self.r.get_result(&self.stream){self.set_text(result.text);}
-        }
+        Ok(())
     }
     fn finish(&mut self)->Result<()> {
+        if self.finished {bail!("Audio already finalized");}
+        self.finished=true;
         let t=Instant::now();
-        #[cfg(not(feature="moonshine"))] {
-            self.stream.accept_waveform(self.rate,&vec![0.0;(self.rate as usize*3)/10]);
-            self.stream.input_finished();self.decode();
-            if let Some(result)=self.r.get_result(&self.stream){self.set_text(result.text);}
+        let mut offset=0;
+        while offset<self.audio.len() {
+            let end=offset+segment_end(&self.audio[offset..],self.rate as usize);
+            let chunk=&self.audio[offset..end];
+            // Exact digital silence cannot contain speech. Do not apply a fixed
+            // amplitude cutoff to quiet speech.
+            if chunk.iter().any(|&v| v!=0.0) {
+                let stream=self.r.create_stream();
+                stream.accept_waveform(self.rate,chunk);
+                self.r.decode(&stream);
+                self.steps+=1;
+                let result=stream.get_result().context("Missing Moonshine result")?;
+                let text=result.text.trim();
+                if !text.is_empty() {
+                    if !self.text.is_empty(){self.text.push(' ');}
+                    self.text.push_str(text);
+                }
+            }
+            offset=end;
         }
-        #[cfg(feature="moonshine")] {
-            // finalize stops the stream and forces inference on all remaining audio.
-            let result=self.stream.take().context("Moonshine stream already finalized")?
-                .finalize().map_err(|e|anyhow!("Moonshine stream finalization: {e}"))?;
-            self.steps+=1;self.set_text(result.text());
+        if !self.text.is_empty(){
+            self.first=Some(ms(self.started.elapsed()));
+            self.first_audio_ms=Some(self.samples as f64*1000.0/self.rate as f64);
         }
         self.compute+=ms(t.elapsed());Ok(())
     }
     fn metrics(&self)->Value{
         let audio=self.samples as f64*1000.0/self.rate as f64;
-        json!({"engine":engine_name(),"audio_ms":audio,"first_partial_ms":self.first,"first_partial_audio_fed_ms":self.first_audio_ms,"asr_compute_ms":self.compute,"decode_steps":self.steps,"rtf_compute":if audio>0.0{Some(self.compute/audio)}else{None},"rss_kib":mem("VmRSS:"),"peak_rss_kib":mem("VmHWM:")})
+        json!({"engine":engine_name(),"mode":"offline-final","audio_ms":audio,"first_partial_ms":self.first,"first_partial_audio_fed_ms":self.first_audio_ms,"asr_compute_ms":self.compute,"decode_steps":self.steps,"rtf_compute":if audio>0.0{Some(self.compute/audio)}else{None},"rss_kib":mem("VmRSS:"),"peak_rss_kib":mem("VmHWM:")})
     }
 }
 // Preserve the strongest channel instead of mixing possibly out-of-phase mics.
@@ -395,10 +363,7 @@ fn format_text(raw: &str) -> String {
 }
 // Moonshine already returns cased and punctuated natural language. Do
 // not run the uppercase Zipformer post-processing over its native text.
-fn format_recognition(raw:&str)->String {
-    #[cfg(feature="moonshine")] {raw.trim().to_owned()}
-    #[cfg(not(feature="moonshine"))] {format_text(raw)}
-}
+fn format_recognition(raw:&str)->String { raw.trim().to_owned() }
 fn window() -> Option<String> {
     let o = Command::new("xdotool").arg("getactivewindow").output().ok()?;
     if !o.status.success() { return None; } let s=String::from_utf8_lossy(&o.stdout).trim().to_owned(); if s.is_empty(){None}else{Some(s)}
@@ -432,11 +397,11 @@ fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
 }
 struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<String>, cpu: f64, mic_open_ms: f64, signal: Signal, gain: f32 }
 impl<'a> Session<'a> {
-    fn start(r: &'a OnlineRecognizer, t: Instant) -> Result<Self> {
+    fn start(r: &'a OfflineRecognizer, t: Instant) -> Result<Self> {
         let gain=read_gain("LITEFLOW_GAIN",1.0)?; let cpu=cpu_ms(); let target=window(); let mut mic=Mic::open()?; let mic_open_ms=ms(t.elapsed());
         let d=Decode::new(r,mic.rate,t)?;
         let mut buf=Vec::with_capacity(8192); buf.append(&mut mic.initial);
-        notify("Listening — speak now", "Release F9 to insert your text.");
+        notify("Listening — speak now", "Stop dictation to insert your text.");
         Ok(Self { mic,d,buf,target,cpu,mic_open_ms,signal:Signal::default(),gain })
     }
     fn stop(mut self, t: Instant) -> Result<Value> {
@@ -490,7 +455,7 @@ fn daemon(threads: i32) -> Result<()> {
     let listener=UnixListener::bind(&p)?; let _guard=SocketGuard(p.clone()); fs::set_permissions(&p,fs::Permissions::from_mode(0o600))?; listener.set_nonblocking(true)?;
     let t=Instant::now(); let r=recognizer(threads)?;
     // Warm the inference path without activating the microphone.
-    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
+    warm_recognizer(&r);
     log(&json!({"event":"ready","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
     let mut active: Option<Session<'_>>=None;
     loop {
@@ -530,7 +495,7 @@ fn daemon(threads: i32) -> Result<()> {
 }
 fn client(cmd: &str) -> Result<()> {
     let t=Instant::now(); let mut c=UnixStream::connect(socket_path()?).context("Daemon is not running; start liteflow-rust daemon")?;
-    c.set_read_timeout(Some(Duration::from_secs(15)))?; c.write_all(cmd.as_bytes())?; c.shutdown(std::net::Shutdown::Write)?;
+    c.set_read_timeout(Some(Duration::from_secs(120)))?; c.write_all(cmd.as_bytes())?; c.shutdown(std::net::Shutdown::Write)?;
     let mut response=String::new(); c.read_to_string(&mut response)?; let mut v: Value=serde_json::from_str(&response)?; v["client_roundtrip_ms"]=json!(ms(t.elapsed())); println!("{v}");
     if v["status"]=="error"{bail!("{}",v["error"]);}
     if v["status"]=="empty"{bail!("No speech recognized; no text pasted");}
@@ -540,7 +505,7 @@ fn client(cmd: &str) -> Result<()> {
 }
 fn bench(files: &[String], threads: i32, paced: bool, repeats: usize) -> Result<()> {
     let t=Instant::now(); let r=recognizer(threads)?; let startup=ms(t.elapsed());
-    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
+    warm_recognizer(&r);
     for rep in 0..repeats { for path in files {
         let w=Wave::read(path).ok_or_else(||anyhow!("Cannot read WAV: {path}"))?;
         let rate=w.sample_rate(); if rate<=0 || w.samples().is_empty(){bail!("Empty or invalid WAV: {path}");}
@@ -560,7 +525,7 @@ fn bench(files: &[String], threads: i32, paced: bool, repeats: usize) -> Result<
 fn probe(threads: i32, seconds: u64) -> Result<()> {
     if !(2..=30).contains(&seconds) {bail!("probe duration must be 2..30 seconds");}
     let r=recognizer(threads)?;
-    let mut warm=Decode::new(&r,16000,Instant::now())?; warm.feed(&vec![0.0;16000])?; warm.finish()?; drop(warm);
+    warm_recognizer(&r);
     let mut mic=Mic::open()?;
     let mut audio=Vec::with_capacity(mic.rate as usize*seconds as usize); audio.append(&mut mic.initial);
     eprintln!("Speak now for {seconds} seconds: the quick brown fox jumps over the lazy dog. Say the sentence once, then remain quiet.");
@@ -610,8 +575,6 @@ fn main()->Result<()> {
     let a:Vec<String>=env::args().skip(1).collect(); let cmd=a.first().map(String::as_str).unwrap_or("help");
     let threads=env::var("LITEFLOW_THREADS").unwrap_or_else(|_|"1".into()).parse::<i32>()?;
     match cmd {
-        #[cfg(feature="moonshine")]
-        "model-manifest"=>{println!("{}",moonshine_rs::get_stt_dependencies("en",Some(ModelArch::TinyStreaming),false).map_err(|e|anyhow!("Moonshine manifest: {e}"))?);Ok(())},
         "daemon"=>daemon(threads),"toggle"|"start"|"stop"|"cancel"|"status"|"quit"=>client(cmd),
         "bench"=>{let mut paced=true;let mut repeats=1usize;let mut files=Vec::new();let mut i=1;while i<a.len(){match a[i].as_str(){"--fast"=>paced=false,"--repeat"=>{i+=1;repeats=a.get(i).context("Missing repeat count")?.parse()?;},s if s.starts_with('-')=>bail!("Unknown flag: {s}"),_=>files.push(a[i].clone())}i+=1;}if files.is_empty()||repeats==0{bail!("bench [--fast] [--repeat N] file.wav ...");}bench(&files,threads,paced,repeats)},
         "probe"=>probe(threads,a.get(1).map(|v|v.parse::<u64>()).transpose()?.unwrap_or(7)),
@@ -648,6 +611,25 @@ mod pcm_tests {
     }
 }
 
-#[cfg(all(test,feature="moonshine"))]
+#[cfg(test)]
 #[test]
 fn preserves_native_punctuation_and_acronyms(){assert_eq!(format_recognition("CPU, GPU, and RAM."),"CPU, GPU, and RAM.");assert_eq!(format_recognition("CPU"),"CPU");}
+
+#[cfg(test)]
+mod compact_model_tests {
+    use super::*;
+    #[test]
+    fn short_utterance_is_not_split() {
+        assert_eq!(segment_end(&vec![0.1;16000*12],16000),16000*12);
+    }
+    #[test]
+    fn long_utterance_splits_at_quiet_boundary() {
+        let mut audio=vec![0.1;16000*34];
+        audio[16000*27-320..16000*27].fill(0.0);
+        assert_eq!(segment_end(&audio,16000),16000*27);
+    }
+    #[test]
+    fn split_never_exceeds_thirty_seconds() {
+        assert!(segment_end(&vec![0.1;16000*40],16000)<=16000*30);
+    }
+}
