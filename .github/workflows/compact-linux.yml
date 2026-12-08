@@ -1,0 +1,42 @@
+name: Compact Linux build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo*'
+      - 'install.sh'
+      - '.github/workflows/compact-linux.yml'
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config bzip2
+      - name: Syntax and Rust tests
+        run: |
+          bash -n install.sh benchmark.sh
+          cargo test --locked --release
+          cargo build --locked --release
+      - name: Smoke test one pinned model
+        run: |
+          set -euo pipefail
+          base=https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27/resolve/d1e6c30921780b8508d04b492dfb3ce8a51605d4
+          mkdir -p "$RUNNER_TEMP/liteflow-model"
+          for f in encoder_model.ort decoder_model_merged.ort tokens.txt; do
+            curl -fL --retry 3 "$base/$f" -o "$RUNNER_TEMP/liteflow-model/$f"
+          done
+          curl -fL --retry 3 "$base/test_wavs/0.wav" -o "$RUNNER_TEMP/speech.wav"
+          LITEFLOW_MODEL="$RUNNER_TEMP/liteflow-model" target/release/liteflow-rust bench --fast "$RUNNER_TEMP/speech.wav" > smoke.jsonl
+          python3 -c 'import json; rows=[json.loads(l) for l in open("smoke.jsonl")]; assert any(r.get("text","").strip() and r.get("decode_steps",0)>0 for r in rows)'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liteflow-linux-x86_64
+          path: target/release/liteflow-rust
+          retention-days: 3
