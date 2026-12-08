@@ -17,29 +17,40 @@ check_space() {
   fi
 }
 check_space "$data" 131072
-check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
-check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
+packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64)
+if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
+  check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
+  check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
+  packages+=(build-essential pkg-config libasound2-dev bzip2)
+else
+  [[ -f "$LITEFLOW_PREBUILT" && -x "$LITEFLOW_PREBUILT" ]] || { echo 'LITEFLOW_PREBUILT must be an executable from a trusted build.' >&2; exit 1; }
+fi
 missing=()
-for pkg in build-essential pkg-config libasound2-dev curl ca-certificates bzip2 xclip xdotool python3 pulseaudio-utils libnotify-bin; do
+for pkg in "${packages[@]}"; do
   if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then missing+=("$pkg"); fi
 done
 if (( ${#missing[@]} )); then
   sudo apt-get update
   sudo apt-get install --no-install-recommends -y "${missing[@]}"
 fi
-if ! command -v cargo >/dev/null; then
-  if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
+if [[ -n ${LITEFLOW_PREBUILT:-} ]]; then
+  candidate="$LITEFLOW_PREBUILT"
+else
+  if ! command -v cargo >/dev/null; then
+    if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
+  fi
+  if ! command -v cargo >/dev/null; then
+    echo 'Rust is required. Install via https://rustup.rs/ (stable, default profile), then rerun this installer.' >&2
+    exit 1
+  fi
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+  export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
+  export CARGO_INCREMENTAL=0
+  # Compile & run source tests before replacing a working installation.
+  cargo test --locked --release --jobs "$CARGO_BUILD_JOBS"
+  cargo build --locked --release --jobs "$CARGO_BUILD_JOBS"
+  candidate="${CARGO_TARGET_DIR:-target}/release/liteflow-rust"
 fi
-if ! command -v cargo >/dev/null; then
-  echo 'Rust is required. Install via https://rustup.rs/ (stable, default profile), then rerun this installer.' >&2
-  exit 1
-fi
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
-export CARGO_INCREMENTAL=0
-# Compile & run source tests before replacing a working installation.
-cargo test --locked --release --jobs "$CARGO_BUILD_JOBS"
-cargo build --locked --release --jobs "$CARGO_BUILD_JOBS"
 name=sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27
 revision=d1e6c30921780b8508d04b492dfb3ce8a51605d4
 base="https://huggingface.co/csukuangfj2/$name/resolve/$revision"
@@ -65,7 +76,7 @@ download LICENSE "$model/LICENSE"
 download test_wavs/0.wav "$data/samples/0.wav"
 # Validate actual inference, not just loading: a real WAV must produce nonempty text.
 if [[ ! -s "$data/samples/0.wav" ]]; then echo 'Required smoke-test WAV unavailable; refusing to activate unverified installation.' >&2; exit 1; fi
-LITEFLOW_MODEL="$model" "${CARGO_TARGET_DIR:-target}/release/liteflow-rust" bench --fast "$data/samples/0.wav" | tee "$data/install-smoke.jsonl"
+LITEFLOW_MODEL="$model" "$candidate" bench --fast "$data/samples/0.wav" | tee "$data/install-smoke.jsonl"
 python3 - "$data/install-smoke.jsonl" <<'PY'
 import json, sys
 rows=[json.loads(s) for s in open(sys.argv[1]) if s.strip().startswith('{')]
@@ -73,7 +84,7 @@ assert any(r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows)
 PY
 bin="$HOME/.local/bin/liteflow-rust"
 if [[ -x "$bin" ]]; then "$bin" quit >/dev/null 2>&1 || true; fi
-install -m 755 "${CARGO_TARGET_DIR:-target}/release/liteflow-rust" "$bin.new"
+install -m 755 "$candidate" "$bin.new"
 mv -f -- "$bin.new" "$bin"
 install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
@@ -118,4 +129,4 @@ du -sh "$model"
 if [[ -d "$data/model" ]]; then
   printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"
 fi
-printf 'Build artifacts remain in %s; remove only this project build output with cargo clean after successful desktop verification if desired.\n' "${CARGO_TARGET_DIR:-$PWD/target}"
+if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then printf 'Build artifacts remain in %s; remove only this project build output with cargo clean after successful desktop verification if desired.\n' "${CARGO_TARGET_DIR:-$PWD/target}"; fi
