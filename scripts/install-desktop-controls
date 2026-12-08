@@ -7,15 +7,24 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
 mkdir -p "$bin" "$state"
 chmod 700 "$state"
-if [[ -n ${DISPLAY:-} && "$desktop" == *cinnamon* ]]; then
-    : # Cinnamon binding already verified above.
-elif [[ -n ${DISPLAY:-} && "$desktop" == *xfce* ]] && command -v xfconf-query >/dev/null; then
+desktop="${XDG_CURRENT_DESKTOP:-}"
+desktop="${desktop,,}"
+if [[ -z ${DISPLAY:-} ]]; then
+    echo "Run this script from your X11 desktop session." >&2
+    exit 1
+fi
+if [[ "$desktop" == *cinnamon* ]]; then
+    python3 configure-cinnamon-shortcut.py "$bin/liteflow-toggle"
+elif [[ "$desktop" == *xfce* ]] && command -v xfconf-query >/dev/null; then
     prop='/commands/custom/F8'
     existing=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
     if [[ -n "$existing" && "$existing" != "$bin/liteflow-toggle" ]]; then
         echo "F8 belongs to another application: $existing. Free F8 in XFCE settings, then rerun this script." >&2
         exit 1
     fi
+else
+    echo "Unsupported desktop shortcut backend: $desktop" >&2
+    exit 1
 fi
 # Retire only the old LiteFlow listener, not unrelated keyboard applications.
 while read -r pid; do
@@ -47,7 +56,9 @@ if [[ -d "$config/autostart" ]]; then
 fi
 install -m 755 liteflow-toggle "$bin/liteflow-toggle"
 install -m 755 liteflow-rust-daemon "$bin/liteflow-rust-daemon"
-if [[ -n ${DISPLAY:-} ]] && command -v xfconf-query >/dev/null; then
+if [[ "$desktop" == *cinnamon* ]]; then
+    : # Cinnamon binding was configured and verified above.
+elif [[ "$desktop" == *xfce* ]]; then
     if [[ -z "$existing" ]]; then
         xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$bin/liteflow-toggle"
     fi
