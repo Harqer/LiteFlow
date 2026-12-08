@@ -380,8 +380,9 @@ fn notify(title: &str, detail: &str) {
     if matches!(env::var("LITEFLOW_NOTIFY").as_deref(), Ok("0")){return;}
     let title=title.to_owned(); let detail=detail.to_owned();
     thread::spawn(move || {
-        let _=Command::new("notify-send").args(["-a","LiteFlow","-t","1600",&title,&detail])
+        let result=Command::new("notify-send").args(["-a","LiteFlow","-t","1600",&title,&detail])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if !matches!(result,Ok(s) if s.success()){log(&json!({"event":"notification_failed","title":title}));}
     });
 }
 fn terminal_target(target: &Option<String>) -> bool {
@@ -534,7 +535,9 @@ fn control_loop(listener:UnixListener,phase:Arc<AtomicU8>,pending:Arc<AtomicUsiz
                 if cmd=="status"{reply(Some(c),&status_json(state));}
                 else if !matches!(cmd,"start"|"stop"|"toggle"|"cancel"|"quit"){
                     reply(Some(c),&json!({"status":"error","error":"unknown command"}));
-                }else if matches!(state,LOADING|TRANSCRIBING|STOPPING|STOPPED) || pending.load(Ordering::Acquire)>=4 {
+                }else if latch.owns_recording() && cmd!="quit" {
+                    reply(Some(c),&json!({"status":"error","error":"Release F9 to finish the current dictation"}));
+                }else if matches!(state,LOADING|TRANSCRIBING|STOPPING|STOPPED) || pending.load(Ordering::Acquire)>0 {
                     reply(Some(c),&json!({"status":"error","error":format!("LiteFlow is {}",state_name(state)),"state":state_name(state)}));
                 }else{queue_request(&tx,&pending,cmd,Some(c));}
             },
