@@ -18,11 +18,11 @@ exec 8>"$runtime/daemon.lock"
 if ! flock -n 8; then
     current=$(status || true)
     if [[ "$current" == *'"state":"loading"'* || "$current" == *'"state":"transcribing"'* || "$current" == *'"state":"stopping"'* ]]; then
-        notify "LiteFlow busy" "Loading, transcribing or stopping. Try F8 again when ready."
+        # The overlay already displays this busy state.
         exit 0
     fi
     if timeout 10s "$bin" quit >/dev/null 2>>"$state/launcher.log" && flock -w 15 8; then
-        notify "LiteFlow stopped" "Parakeet unloaded."
+        : # Overlay disappears after verified shutdown.
     else
         notify -u critical "LiteFlow" "Shutdown not confirmed; see launcher.log."
         exit 1
@@ -35,21 +35,15 @@ if current=$(status) && [[ "$current" != *'"state":"stopped"'* ]]; then
     notify -u critical "LiteFlow" "Older daemon active; finish the desktop upgrade first."
     exit 1
 fi
-notify "Loading Parakeet..." "F9 is enabled after startup."
+
 LITEFLOW_THREADS="${LITEFLOW_THREADS:-2}" setsid -f "$HOME/.local/bin/liteflow-rust-daemon" \
     </dev/null >/dev/null 2>&1 8>&- 9>&-
-for ((i=0;i<120;i++)); do
-    current=$(status || true)
-    if [[ "$current" == *'"state":"ready"'* && "$current" == *'"keyboard":"F9"'* && "$current" == *'"engine":"parakeet-unified-en-0.6b-int8"'* ]]; then
-        notify "LiteFlow ready" "Hold F9 to dictate; release to paste."
-        exit 0
-    fi
-    if (( i > 3 )) && flock -n 8; then
-        flock -u 8
-        notify -u critical "LiteFlow startup failed" "Check daemon.log; F9 may be in use."
-        exit 1
-    fi
-    sleep 0.5
+# Wait only for process ownership, not model initialization. The daemon
+# displays its own loading UI and emits exactly one readiness notification.
+for ((i=0;i<100;i++)); do
+    if ! flock -n 8; then exit 0; fi
+    flock -u 8
+    sleep 0.05
 done
-notify -u critical "LiteFlow startup not confirmed" "Check daemon.log before retrying."
+notify -u critical "LiteFlow startup failed" "Check daemon.log."
 exit 1
