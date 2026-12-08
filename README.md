@@ -1,6 +1,6 @@
-# LiteFlow — compact offline English dictation (Linux X11)
+# LiteFlow — Parakeet offline English dictation (Linux X11)
 
-Native Rust daemon, Sherpa-ONNX 2.0.3, and one pinned Moonshine Tiny English quantized model (2026-02-27). The model has about 44.2 MB of required files; the native runtime and compiler caches are separate. No Python inference, cloud service, secondary model, or generative rewrite. Audio stays in memory.
+Native Rust daemon, Sherpa-ONNX 2.0.3, and one pinned NVIDIA Parakeet Unified English 0.6B INT8 model. The model has 663,043,117 bytes (632.3 MiB) of required files; the native runtime and compiler caches are separate. No Python inference, cloud service, secondary model, or generative rewrite. Audio stays in memory.
 
 ## Install on Linux Mint XFCE (x86_64)
 
@@ -33,7 +33,11 @@ If capture fails, inspect `~/.local/state/liteflow-rust/daemon.log` (or XDG_STAT
 
 Provide manually checked reference text for each WAV in a JSON filename-to-transcript map. Compare word error rate on actual technical dictation and typical room noise. The benchmark reports stop-to-final latency, CPU/memory and inference real-time factor; first-partial metrics are retained for compatibility but offline decoding has no pre-final hypothesis. Benchmark output contains transcripts; live telemetry does not. Nonempty smoke inference alone is not an accuracy benchmark.
 
-This exact February quantized export has not been shown to beat the previous Zipformer on your voice. Do not claim the July 2026 streaming-model benchmark for this offline export. The old model is retained only for rollback and may be removed after the new binary is accepted. Do not delete unrelated caches or models. After verifying the new daemon, `cargo clean` removes this project's compiler output (not the installed binary).
+This exact quantized export has not been evaluated on your voice. The selected Sherpa export supports offline recognition only. The old model is retained only for rollback and may be removed after the new binary is accepted. Do not delete unrelated caches or models. After verifying the new daemon, `cargo clean` removes this project's compiler output (not the installed binary).
 
-Model: https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27/tree/d1e6c30921780b8508d04b492dfb3ce8a51605d4
-Rust API: https://github.com/k2-fsa/sherpa-onnx/blob/master/rust-api-examples/examples/moonshine_v2.rs
+Model: https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming/tree/8c3a10fb13408c7a7054f6898958bf1c64a8d6c7
+Rust API: https://github.com/k2-fsa/sherpa-onnx/blob/master/rust-api-examples/examples/nemo_parakeet.rs
+
+## Low-storage setup using a prebuilt executable
+
+After the Parakeet Linux build passes, download its `liteflow-parakeet-linux-x86_64` artifact from the matching branch's GitHub Actions run. Extract it, make it executable, and run `LITEFLOW_PREBUILT=/absolute/path/to/liteflow-rust bash install.sh` from this branch's checkout. This avoids building locally. Only one model is downloaded; no Python environment is required. Installer smoke testing is still mandatory. Keep the previous installation until desktop dictation is verified.
