@@ -400,8 +400,8 @@ fn paste(text: &str, target: &Option<String>) -> Result<&'static str> {
     if !child.wait()?.success() { bail!("Clipboard write failed"); }
     if target.is_none() || *target != window() { return Ok("clipboard_only_focus_changed"); }
     let key = env::var("LITEFLOW_PASTE_KEY").unwrap_or_else(|_| if terminal {"ctrl+shift+v".into()} else {"ctrl+v".into()});
-    let status = Command::new("xdotool").args(["key","--clearmodifiers","--delay","0",&key]).status()?;
-    Ok(if status.success() {"paste_dispatched"} else {"clipboard_only_paste_failed"})
+    let status = Command::new("xdotool").args(["key","--clearmodifiers","--delay","0",&key]).status();
+    Ok(if matches!(status,Ok(s) if s.success()) {"paste_dispatched"} else {"clipboard_only_paste_failed"})
 }
 struct Session<'a> { mic: Mic, d: Decode<'a>, buf: Vec<f32>, target: Option<String>, cpu: f64, mic_open_ms: f64, signal: Signal, gain: f32 }
 impl<'a> Session<'a> {
@@ -456,53 +456,187 @@ impl<'a> Session<'a> {
 fn log(v: &Value) { eprintln!("{v}"); }
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard { fn drop(&mut self){let _=fs::remove_file(&self.0);} }
+mod keyboard;
+use std::sync::{atomic::{AtomicU8,AtomicUsize},mpsc};
+use std::os::fd::AsRawFd;
+
+const LOADING:u8=0;
+const READY:u8=1;
+const RECORDING:u8=2;
+const TRANSCRIBING:u8=3;
+const STOPPING:u8=4;
+const STOPPED:u8=5;
+fn state_name(s:u8)->&'static str {
+    match s {LOADING=>"loading",READY=>"ready",RECORDING=>"recording",TRANSCRIBING=>"transcribing",STOPPING=>"stopping",_=>"stopped"}
+}
+fn status_json(s:u8)->Value {
+    json!({"state":state_name(s),"status":if s==READY{"idle"}else{state_name(s)},"engine":engine_name(),"rss_kib":mem("VmRSS:"),"keyboard":if s==LOADING||s==STOPPED{"not_ready"}else{"F9"}})
+}
+// Keep the lock inode for the lifetime of the daemon, including socket cleanup.
+fn acquire_daemon_lock(p:&std::path::Path)->Result<fs::File>{
+    let file=fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(p)?;
+    if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0 {
+        bail!("LiteFlow already running or starting");
+    }
+    Ok(file)
+}
+fn bind_control(p:&std::path::Path)->Result<UnixListener>{
+    if p.exists(){
+        match UnixStream::connect(p){
+            Ok(mut c)=>{let _=c.write_all(b"status");bail!("LiteFlow already running (legacy socket)");},
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::NotFound)=>{
+                if p.exists(){fs::remove_file(p)?;}
+            },
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let listener=UnixListener::bind(p)?;
+    fs::set_permissions(p,fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+struct Request { cmd:String, conn:Option<UnixStream> }
+fn reply(conn:Option<UnixStream>,v:&Value){
+    if let Some(mut c)=conn{let _=writeln!(c,"{v}");}
+}
+fn queue_request(tx:&mpsc::Sender<Request>,pending:&AtomicUsize,cmd:&str,conn:Option<UnixStream>)->bool {
+    pending.fetch_add(1,Ordering::AcqRel);
+    if let Err(e)=tx.send(Request{cmd:cmd.to_owned(),conn}){
+        pending.fetch_sub(1,Ordering::AcqRel);
+        reply(e.0.conn,&json!({"status":"error","error":"Daemon worker stopped"})); false
+    }else{true}
+}
+fn control_loop(listener:UnixListener,phase:Arc<AtomicU8>,pending:Arc<AtomicUsize>,shutdown:Arc<AtomicBool>,
+                tx:mpsc::Sender<Request>,registered:mpsc::SyncSender<Result<(),String>>){
+    let keys=match keyboard::Keyboard::grab(){
+        Ok(k)=>{let _=registered.send(Ok(()));k},
+        Err(e)=>{let _=registered.send(Err(e.to_string()));return;}
+    };
+    let mut latch=keyboard::KeyLatch::default();
+    while !shutdown.load(Ordering::Acquire){
+        while let Some(pressed)=keys.next_edge(){
+            latch.edge(pressed,||{
+                if phase.load(Ordering::Acquire)==READY && pending.load(Ordering::Acquire)==0{
+                    queue_request(&tx,&pending,"start",None)
+                }else{false}
+            },||{queue_request(&tx,&pending,"stop",None);});
+        }
+        match listener.accept(){
+            Ok((mut c,_))=>{
+                let _=c.set_read_timeout(Some(Duration::from_millis(100)));
+                let _=c.set_write_timeout(Some(Duration::from_millis(200)));
+                let mut b=[0u8;64];
+                let n=c.read(&mut b).unwrap_or(0);
+                if n==0{continue;} // A disconnected probe is not a dictation error.
+                let cmd=String::from_utf8_lossy(&b[..n]);
+                let cmd=cmd.trim();
+                let state=phase.load(Ordering::Acquire);
+                if cmd=="status"{reply(Some(c),&status_json(state));}
+                else if !matches!(cmd,"start"|"stop"|"toggle"|"cancel"|"quit"){
+                    reply(Some(c),&json!({"status":"error","error":"unknown command"}));
+                }else if matches!(state,LOADING|TRANSCRIBING|STOPPING|STOPPED) || pending.load(Ordering::Acquire)>=4 {
+                    reply(Some(c),&json!({"status":"error","error":format!("LiteFlow is {}",state_name(state)),"state":state_name(state)}));
+                }else{queue_request(&tx,&pending,cmd,Some(c));}
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{},
+            Err(e)=>{log(&json!({"event":"control_error","error":e.to_string()}));break;}
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+struct ControlGuard { shutdown:Arc<AtomicBool>, handle:Option<thread::JoinHandle<()>> }
+impl Drop for ControlGuard{
+    fn drop(&mut self){
+        self.shutdown.store(true,Ordering::Release);
+        if let Some(h)=self.handle.take(){let _=h.join();}
+    }
+}
 fn daemon(threads: i32) -> Result<()> {
-    if env::var_os("DISPLAY").is_none() { bail!("X11 DISPLAY required"); }
+    if env::var_os("DISPLAY").is_none(){bail!("X11 DISPLAY required");}
     let p=socket_path()?;
-    if p.exists() { if UnixStream::connect(&p).is_ok(){bail!("LiteFlow already running");} fs::remove_file(&p)?; }
-    let listener=UnixListener::bind(&p)?; let _guard=SocketGuard(p.clone()); fs::set_permissions(&p,fs::Permissions::from_mode(0o600))?; listener.set_nonblocking(true)?;
-    let t=Instant::now(); let r=recognizer(threads)?;
-    // Warm the inference path without activating the microphone.
+    let _owner=acquire_daemon_lock(&p.with_file_name("daemon.lock"))?;
+    let listener=bind_control(&p)?;
+    let _socket=SocketGuard(p);
+    let phase=Arc::new(AtomicU8::new(LOADING));
+    let pending=Arc::new(AtomicUsize::new(0));
+    let shutdown=Arc::new(AtomicBool::new(false));
+    let (tx,rx)=mpsc::channel();
+    let (reg_tx,reg_rx)=mpsc::sync_channel(1);
+    let (cp,pp,ss)=(phase.clone(),pending.clone(),shutdown.clone());
+    let handle=thread::spawn(move||control_loop(listener,cp,pp,ss,tx,reg_tx));
+    let _control=ControlGuard{shutdown,handle:Some(handle)};
+    reg_rx.recv().context("Keyboard thread stopped")?.map_err(|e|anyhow!(e))?;
+    let t=Instant::now();let r=recognizer(threads)?;
     warm_recognizer(&r);
-    log(&json!({"event":"ready","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
-    let mut active: Option<Session<'_>>=None;
-    loop {
-        if let Ok((mut c,_))=listener.accept() {
-            let at=Instant::now(); c.set_read_timeout(Some(Duration::from_millis(100)))?;
-            c.set_write_timeout(Some(Duration::from_millis(100)))?;
-            let mut b=[0u8;64]; let n=c.read(&mut b).unwrap_or(0); let cmd=String::from_utf8_lossy(&b[..n]);
-            let reply=match cmd.trim() {
-                "quit" => {let _=c.write_all(b"{\"status\":\"stopping\"}\n"); break;},
-                "status"=>json!({"status":if active.is_some(){"recording"}else{"idle"},"engine":engine_name(),"rss_kib":mem("VmRSS:")}),
-                "cancel"=>{active=None;json!({"status":"cancelled"})},
-                "toggle"|"start"|"stop"=>{
-                    let start=cmd.trim()=="start" || (cmd.trim()=="toggle" && active.is_none());
-                    if start { if active.is_some(){json!({"status":"already_recording"})} else { match Session::start(&r,at){Ok(s)=>{active=Some(s);json!({"status":"recording","start_ms":ms(at.elapsed())})},Err(e)=>json!({"status":"error","error":e.to_string()})} } }
-                    else {match active.take(){Some(s)=>match s.stop(at){Ok(m)=>{log(&m);m},Err(e)=>json!({"status":"error","error":e.to_string()})},None=>json!({"status":"idle"})}}
-                },
-                _=>json!({"status":"error","error":"unknown command"}),
-            };
-            if reply["status"]=="error" {log(&reply); notify("Dictation failed","Check the selected microphone or LiteFlow log.");}
-            if reply["status"]=="empty" {
-                let raw_saturated=reply["signal"]["raw_saturated_percent"].as_f64().unwrap_or(0.0);
-                let rms=reply["signal"]["raw_rms_percent"].as_f64().unwrap_or(0.0);
-                if raw_saturated>=0.1 || rms>35.0 {notify("No speech recognized — input overloaded or noisy","Reduce the microphone input level or select another source. No text inserted.");}
-                else {notify("No speech recognized","No text was inserted. Check your microphone source.");}
-            }
-            if matches!(reply["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){notify("Transcript copied","Paste manually into the intended text field.");}
-            let _=writeln!(c,"{reply}");
+    phase.store(READY,Ordering::Release);
+    log(&json!({"event":"ready","state":"ready","keyboard":"F9","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
+    let mut active:Option<Session<'_>>=None;
+    loop{
+        match rx.try_recv(){
+            Ok(Request{cmd,conn})=>{
+                let at=Instant::now();
+                let result=match cmd.as_str(){
+                    "quit"=>{
+                        phase.store(STOPPING,Ordering::Release);
+                        drop(active.take());
+                        reply(conn,&json!({"status":"stopping","state":"stopping"}));
+                        break;
+                    },
+                    "cancel"=>{active=None;phase.store(READY,Ordering::Release);json!({"status":"cancelled"})},
+                    "start"|"stop"|"toggle"=>{
+                        let start=cmd=="start" || (cmd=="toggle" && active.is_none());
+                        if start{
+                            if active.is_some(){json!({"status":"already_recording"})}
+                            else{
+                                match Session::start(&r,at){
+                                    Ok(s)=>{active=Some(s);phase.store(RECORDING,Ordering::Release);json!({"status":"recording","start_ms":ms(at.elapsed())})},
+                                    Err(e)=>{phase.store(READY,Ordering::Release);json!({"status":"error","error":e.to_string()})}
+                                }
+                            }
+                        }else{
+                            match active.take(){
+                                Some(s)=>{
+                                    phase.store(TRANSCRIBING,Ordering::Release);
+                                    notify("Transcribing","Processing locally with Parakeet.");
+                                    let v=match s.stop(at){Ok(m)=>{log(&m);m},Err(e)=>json!({"status":"error","error":e.to_string()})};
+                                    phase.store(READY,Ordering::Release);v
+                                },
+                                None=>json!({"status":"idle"})
+                            }
+                        }
+                    },
+                    _=>json!({"status":"error","error":"unknown command"})
+                };
+                if result["status"]=="error"{log(&result);notify("Dictation failed",result["error"].as_str().unwrap_or("Check LiteFlow log."));}
+                if result["status"]=="empty"{notify("No speech recognized","Check microphone input. No text inserted.");}
+                if matches!(result["status"].as_str(),Some("clipboard_only_focus_changed"|"clipboard_only_paste_failed")){
+                    notify("Transcript copied","Automatic insertion was not dispatched. Paste manually.");
+                }
+                reply(conn,&result);
+                pending.fetch_sub(1,Ordering::AcqRel);
+            },
+            Err(mpsc::TryRecvError::Empty)=>{},
+            Err(mpsc::TryRecvError::Disconnected)=>bail!("Desktop control thread stopped")
         }
         let capture_error=active.as_mut().and_then(|s|drain(&mut s.mic.rx,&mut s.d,&mut s.buf,false,&mut s.signal,s.gain).err());
-        if let Some(e)=capture_error {
-            active=None;log(&json!({"status":"error","error":e.to_string(),"engine":engine_name()}));
-            notify("Dictation failed","Audio inference failed; no text inserted.");
+        if let Some(e)=capture_error{
+            active=None;phase.store(READY,Ordering::Release);
+            log(&json!({"status":"error","error":e.to_string(),"engine":engine_name()}));
+            notify("Dictation failed","Audio capture failed; no text inserted.");
         }
-        thread::sleep(Duration::from_millis(if active.is_some(){4}else{15}));
+        thread::sleep(Duration::from_millis(if active.is_some(){4}else{8}));
     }
+    phase.store(STOPPED,Ordering::Release);
     Ok(())
 }
 fn client(cmd: &str) -> Result<()> {
-    let t=Instant::now(); let mut c=UnixStream::connect(socket_path()?).context("Daemon is not running; start liteflow-rust daemon")?;
+    let t=Instant::now(); let mut c=match UnixStream::connect(socket_path()?){
+        Ok(c)=>c,
+        Err(e) if cmd=="status" && matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::ConnectionRefused)=>{
+            println!("{}",json!({"state":"stopped","status":"stopped"}));bail!("Daemon is stopped");
+        },
+        Err(e)=>return Err(e).context("Daemon is not running; press F8 to start LiteFlow")
+    };
     c.set_read_timeout(Some(Duration::from_secs(120)))?; c.write_all(cmd.as_bytes())?; c.shutdown(std::net::Shutdown::Write)?;
     let mut response=String::new(); c.read_to_string(&mut response)?; let mut v: Value=serde_json::from_str(&response)?; v["client_roundtrip_ms"]=json!(ms(t.elapsed())); println!("{v}");
     if v["status"]=="error"{bail!("{}",v["error"]);}
@@ -650,5 +784,24 @@ mod compact_model_tests {
     #[test]
     fn split_never_exceeds_thirty_seconds() {
         assert!(segment_end(&vec![0.1;16000*40],16000)<=16000*30);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[test] fn phase_names_and_status(){
+        for (state,name) in [(LOADING,"loading"),(READY,"ready"),(RECORDING,"recording"),(TRANSCRIBING,"transcribing"),(STOPPING,"stopping"),(STOPPED,"stopped")] {
+            assert_eq!(status_json(state)["state"],name);
+        }
+        assert_eq!(status_json(READY)["status"],"idle");
+    }
+    #[test] fn duplicate_lock_is_rejected_and_released(){
+        let path=env::temp_dir().join(format!("liteflow-lock-test-{}",std::process::id()));
+        let a=acquire_daemon_lock(&path).unwrap();
+        assert!(acquire_daemon_lock(&path).is_err());
+        drop(a);
+        assert!(acquire_daemon_lock(&path).is_ok());
+        fs::remove_file(path).unwrap();
     }
 }
