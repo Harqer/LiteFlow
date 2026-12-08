@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+bin="$HOME/.local/bin/liteflow-rust"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
+
+mkdir -p "$state"
+exec 9>"$state/toggle.lock"
+flock -n 9 || exit 0
+
+if pgrep -u "$UID" -f "^$bin daemon$" >/dev/null; then
+    if timeout 90s "$bin" quit >/dev/null 2>&1; then
+        notify-send "LiteFlow" "Stopped"
+    else
+        notify-send "LiteFlow" "Unable to stop daemon"
+    fi
+    exit
+fi
+
+notify-send "LiteFlow" "Loading Parakeet..."
+
+LITEFLOW_THREADS=2 setsid -f \
+    "$HOME/.local/bin/liteflow-rust-daemon" \
+    </dev/null >/dev/null 2>&1 9>&-
+
+socket="${XDG_RUNTIME_DIR:-/run/user/$UID}/liteflow-rust/control.sock"
+
+for ((i=0; i<100; i++)); do
+    [[ -S "$socket" ]] && break
+    sleep 0.2
+done
+
+if result=$(timeout 90s "$bin" status 2>/dev/null) &&
+   [[ "$result" == *parakeet-unified* ]]; then
+
+    if ! pgrep -u "$UID" -f '[/]liteflow-ptt F9 ' >/dev/null; then
+        if [[ -x "$HOME/.local/bin/liteflow-ptt" ]]; then
+            setsid -f "$HOME/.local/bin/liteflow-ptt" F9 "$bin" \
+                </dev/null >/dev/null 2>&1 9>&-
+        else
+            notify-send "LiteFlow" "Model ready, but F9 listener missing"
+            exit 1
+        fi
+    fi
+
+    notify-send "LiteFlow" "Ready — hold F9 to dictate"
+else
+    notify-send -u critical "LiteFlow" "Startup failed — check daemon.log"
+fi

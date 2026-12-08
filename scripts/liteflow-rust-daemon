@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
+mkdir -p "$state"
+chmod 700 "$state"
+umask 077
+exec "$HOME/.local/bin/liteflow-rust" daemon >> "$state/daemon.log" 2>&1
