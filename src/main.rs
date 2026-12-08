@@ -3,7 +3,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{json, Value};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, Wave};
-fn engine_name() -> &'static str { "moonshine-tiny-en-quantized-2026-02-27" }
+fn engine_name() -> &'static str { "parakeet-unified-en-0.6b-int8" }
 use std::{env, fs, io::{Read, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000.0 }
@@ -20,7 +20,7 @@ fn mem(key: &str) -> Option<u64> {
 fn data_dir() -> Result<PathBuf> {
     Ok(env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(PathBuf::from(env::var("HOME")?).join(".local/share")).join("liteflow-rust"))
 }
-fn model_dir() -> Result<PathBuf> { Ok(env::var_os("LITEFLOW_MODEL").map(PathBuf::from).unwrap_or(data_dir()?.join("moonshine-tiny-en-2026-02-27"))) }
+fn model_dir() -> Result<PathBuf> { Ok(env::var_os("LITEFLOW_MODEL").map(PathBuf::from).unwrap_or(data_dir()?.join("parakeet-unified-en-0.6b-int8"))) }
 fn socket_path() -> Result<PathBuf> {
     let dir = PathBuf::from(env::var("XDG_RUNTIME_DIR").context("Run in your desktop login session (XDG_RUNTIME_DIR missing)")?).join("liteflow-rust");
     fs::create_dir_all(&dir)?; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -35,12 +35,14 @@ fn recognizer(threads: i32) -> Result<OfflineRecognizer> {
         Ok(Some(p.to_str().context("non-UTF8 path")?.to_owned()))
     };
     let mut c = OfflineRecognizerConfig::default();
-    c.model_config.moonshine.encoder = file("encoder_model.ort")?;
-    c.model_config.moonshine.merged_decoder = file("decoder_model_merged.ort")?;
+    c.model_config.transducer.encoder = file("encoder.int8.onnx")?;
+    c.model_config.transducer.decoder = file("decoder.int8.onnx")?;
+    c.model_config.transducer.joiner = file("joiner.int8.onnx")?;
+    c.model_config.model_type = Some("nemo_transducer".into());
     c.model_config.tokens = file("tokens.txt")?;
     c.model_config.provider = Some("cpu".into());
     c.model_config.num_threads = threads;
-    OfflineRecognizer::create(&c).context("Could not initialize Moonshine")
+    OfflineRecognizer::create(&c).context("Could not initialize Parakeet")
 }
 // The offline API expects one complete waveform per stream. Bound resident audio
 // and split long utterances at quiet boundaries, never silently truncate audio.
@@ -97,7 +99,7 @@ impl<'a> Decode<'a> {
                 stream.accept_waveform(self.rate,chunk);
                 self.r.decode(&stream);
                 self.steps+=1;
-                let result=stream.get_result().context("Missing Moonshine result")?;
+                let result=stream.get_result().context("Missing Parakeet result")?;
                 let text=result.text.trim();
                 if !text.is_empty() {
                     if !self.text.is_empty(){self.text.push(' ');}
@@ -367,7 +369,7 @@ fn format_text(raw: &str) -> String {
     for c in s.chars() { if cap && c.is_alphabetic() { out.extend(c.to_uppercase()); cap=false; } else { out.push(c); } if matches!(c,'.'|'?'|'!'|'\n') { cap=true; } }
     out
 }
-// Moonshine already returns cased and punctuated natural language. Do
+// Parakeet already returns cased and punctuated natural language. Do
 // not run the uppercase Zipformer post-processing over its native text.
 fn format_recognition(raw:&str)->String { raw.trim().to_owned() }
 fn window() -> Option<String> {
