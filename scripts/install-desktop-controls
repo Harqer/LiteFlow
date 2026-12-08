@@ -7,7 +7,9 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
 mkdir -p "$bin" "$state"
 chmod 700 "$state"
-if [[ -n ${DISPLAY:-} ]] && command -v xfconf-query >/dev/null; then
+if [[ -n ${DISPLAY:-} && "$desktop" == *cinnamon* ]]; then
+    : # Cinnamon binding already verified above.
+elif [[ -n ${DISPLAY:-} && "$desktop" == *xfce* ]] && command -v xfconf-query >/dev/null; then
     prop='/commands/custom/F8'
     existing=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
     if [[ -n "$existing" && "$existing" != "$bin/liteflow-toggle" ]]; then
@@ -54,5 +56,6 @@ if [[ -n ${DISPLAY:-} ]] && command -v xfconf-query >/dev/null; then
     }
     echo 'F8 configured. F9 is registered by the daemon at startup.'
 else
-    echo "XFCE shortcut registration requires a desktop session. Bind F8 to $bin/liteflow-toggle." >&2
+    echo "No supported desktop shortcut backend detected. Bind F8 to $bin/liteflow-toggle in your desktop settings." >&2
+    exit 1
 fi
