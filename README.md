@@ -1,14 +1,16 @@
-# LiteFlow — Private, Offline AI Voice Dictation for Linux
+# Qubit Dictate — Private AI Voice Typing
 
-LiteFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
+Formerly LiteFlow. The existing repository and internal binary names remain compatible with installed versions.
 
-Unlike a hosted speech recognition API, LiteFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
+Qubit Dictate is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
 
-**Platform:** Linux x86-64, X11 (tested on Linux Mint XFCE). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
+Unlike a hosted speech recognition API, Qubit Dictate runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
+
+**Native platform:** Linux x86-64, X11 (tested on Linux Mint XFCE; Cinnamon shortcut support is implemented). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
 
 ## Why Parakeet instead of Whisper or Moonshine?
 
-Accuracy comes first, followed by response time and resource consumption. NVIDIA Parakeet Unified English 0.6B combines a FastConformer encoder with an RNN-T decoder. LiteFlow uses its offline INT8 ONNX export to decode complete utterances rather than sacrificing context for early partial text.
+Accuracy comes first, followed by response time and resource consumption. NVIDIA Parakeet Unified English 0.6B combines a FastConformer encoder with an RNN-T decoder. Qubit Dictate uses its offline INT8 ONNX export to decode complete utterances rather than sacrificing context for early partial text.
 
 ### Published English speech recognition benchmark (October 22, 2026)
 
@@ -22,13 +24,13 @@ Accuracy comes first, followed by response time and resource consumption. NVIDIA
 | Moonshine Tiny | 6.5% | 13.2% | 0.06 | 584 MB |
 | Whisper Tiny | 8.3% | 11.7% | 0.07 | 521 MB |
 
-Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings. These are third-party measurements, not LiteFlow Linux measurements.
+Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings. These are third-party measurements, not Qubit Dictate Linux measurements.
 
 Parakeet Unified had about 51% fewer word errors than Moonshine Tiny on the held-out set, at the cost of more compute and memory. RTF is compute time divided by speech duration; below 1.0 means faster than the audio's duration, not necessarily instant text insertion.
 
 NVIDIA's [official model card](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) also reports offline WER of 5.91% versus 6.04% for Parakeet TDT v2 and 6.92% for Nemotron Speech Streaming on its OpenASR evaluation. Different datasets, runtimes and quantization can change rankings; no universal accuracy claim is made.
 
-### Actual LiteFlow terminal benchmark (Linux Mint, December 2026)
+### Actual Qubit Dictate terminal benchmark (Linux Mint, December 2026)
 
 One installation smoke test using the pinned Parakeet human-speech WAV and a single CPU inference thread produced the following observed results (rounded; paths and transcript omitted):
 
@@ -47,37 +49,36 @@ Speech recognition      PASS (nonempty transcript)
 
 A subsequent running-daemon status check reported approximately 795 MiB resident memory and 3.57 ms control-socket round-trip time. Socket latency is not transcription latency. The daemon keeps the model resident to avoid repeating cold initialization. The single-clip smoke test does not establish WER or a typical/p95 response time. Two-thread performance and accuracy on diverse live dictation remain to be measured.
 
-## Install
+## Install and run
 
-Linux x86-64, X11, XFCE. Run as your desktop user (sudo is only used for missing apt dependencies).
-
-```bash
-git clone https://github.com/Harqer/LiteFlow.git
-cd LiteFlow
-bash install.sh
-```
-
-For a source build, install stable Rust via [rustup](https://rustup.rs/) first. To avoid a local compilation, download the `liteflow-parakeet-linux-x86_64` artifact from a successful **matching revision** of the [Linux build](https://github.com/Harqer/LiteFlow/actions), then:
+**Linux desktop:** x86-64, apt-based Linux, X11, XFCE or Cinnamon. Run in your desktop session as a regular user. Git and internet access are required for first setup. The installer can install Rust, request sudo for system dependencies, build and test the application, and download about 632 MiB of model files.
 
 ```bash
-gh run download RUN_ID -R Harqer/LiteFlow \
-  -n liteflow-parakeet-linux-x86_64 -D prebuilt
-chmod +x prebuilt/liteflow-rust
-LITEFLOW_PREBUILT="$PWD/prebuilt/liteflow-rust" bash install.sh
+git clone https://github.com/Harqer/LiteFlow.git && cd LiteFlow && bash scripts/install-and-run
 ```
 
-Replace RUN_ID with the successful run ID. Artifacts expire after three days. The installer reuses existing model files of the expected sizes, smoke-tests inference, installs the executable and launchers, migrates the old F9 listener, and registers F8. It does not start the model at login. If F8 already belongs to another application, the installer reports the conflict rather than silently replacing that binding.
+Wait for the Ready notification, hold **F9** to dictate and release to paste. Press **F8** to stop or restart. To start without reinstalling:
+
+```bash
+~/.local/bin/qubit-dictate
+```
+
+Already cloned? Run `git pull --ff-only && bash scripts/install-and-run` from the repository. If F8 belongs to another application, free it in desktop settings before retrying.
+
+**Web app (preview):** after GitHub Pages is enabled for this repository, open the project site and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+
+**Developer build:** `bash install.sh` installs without launching. For a prebuilt executable, obtain the matching revision's trusted Linux build artifact and run `LITEFLOW_PREBUILT=/absolute/path/to/liteflow-rust bash scripts/install-and-run`.
 
 ## Keyboard controls
 
 | Key | Action |
 |---|---|
-| F8 | Start LiteFlow and load Parakeet; wait for the ready notification. |
+| F8 | Start Qubit Dictate and load Parakeet; wait for the ready notification. |
 | F9 (hold) | Record into the currently focused application. |
 | F9 (release) | Transcribe locally and paste. |
-| F8 again | Stop LiteFlow and release model memory and the F9 grab. |
+| F8 again | Stop Qubit Dictate and release model memory and the F9 grab. |
 
-F9 is registered natively by the Rust daemon, not by an external executable. It is available only while LiteFlow is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
+F9 is registered natively by the Rust daemon, not by an external executable. It is available only while Qubit Dictate is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
 
 To check the current state or control the daemon manually:
 
@@ -98,7 +99,7 @@ Status reports loading, ready (idle), recording, transcribing, stopping or stopp
 - Microphone capture opens only while dictating; audio is buffered in RAM rather than written to recordings on disk.
 - The daemon listens on a permission-restricted local Unix socket, not a network port.
 - Text is inserted only if the same top-level X11 window remains focused; otherwise it is copied for manual paste. The exact field within a window cannot be verified.
-- Clipboard contents are replaced. Clipboard managers and receiving applications may retain or transmit the transcript; LiteFlow cannot control their privacy policies.
+- Clipboard contents are replaced. Clipboard managers and receiving applications may retain or transmit the transcript; Qubit Dictate cannot control their privacy policies.
 - Live daemon telemetry records timing and signal statistics, not transcript text. Explicit benchmark/probe commands can display or save transcripts locally.
 - Downloads and system package installation need internet access; offline operation begins once setup completes.
 
