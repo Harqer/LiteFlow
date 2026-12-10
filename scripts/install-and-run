@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 || $EUID == 0 || -z ${DISPLAY:-} || ${XDG_SESSION_TYPE:-x11} == wayland ]]; then
+  echo 'Run as a regular user in a Linux x86-64 X11 desktop session.' >&2; exit 1
+fi
+desktop="${XDG_CURRENT_DESKTOP:-}"
+case "${desktop,,}" in *xfce*|*cinnamon*) ;; *) echo 'Supported desktop environments: XFCE and Cinnamon.' >&2; exit 1;; esac
+command -v apt-get >/dev/null || { echo 'An apt-based distribution is required.' >&2; exit 1; }
+if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
+  if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
+  if ! command -v cargo >/dev/null; then
+    command -v curl >/dev/null || sudo apt-get install -y curl ca-certificates
+    tmp=$(mktemp)
+    trap 'rm -f -- "$tmp"' EXIT
+    echo 'Installing the official Rust toolchain (rustup).'
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$tmp"
+    sh "$tmp" -y --profile minimal --default-toolchain stable
+    source "$HOME/.cargo/env"
+  fi
+fi
+bash install.sh
+"$HOME/.local/bin/qubit-dictate"
