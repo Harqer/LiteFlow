@@ -14,11 +14,12 @@ jobs:
         with:
           node-version: '22'
       - name: Shell syntax
-        run: bash -n install.sh scripts/install-and-run scripts/qubit-dictate
+        run: |
+          for file in install.sh scripts/install-and-run scripts/qubit-dictate; do bash -n "$file" || exit; done
       - name: Browser module syntax
         run: |
           for file in docs/app.js docs/asr-worker.js docs/sw.js; do
-            node --input-type=module --check < "$file"
+            node --input-type=module --check < "$file" || exit
           done
       - name: Manifest and shell assets
         run: |
