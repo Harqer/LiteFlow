@@ -89,7 +89,7 @@ impl Overlay {
     pub fn open()->Result<Self>{
         unsafe{
             let d=XOpenDisplay(std::ptr::null());
-            if d.is_null(){bail!("Cannot open display for LiteFlow indicator");}
+            if d.is_null(){bail!("Cannot open display for Qubit Dictate indicator");}
             let (mut ev,mut err)=(0,0);
             if XShapeQueryExtension(d,&mut ev,&mut err)==0{XCloseDisplay(d);bail!("X11 Shape extension unavailable");}
             let screen=XDefaultScreen(d);
@@ -104,7 +104,7 @@ impl Overlay {
             attrs.override_redirect=1;
             // Override-redirect: never enters the focus/taskbar/window-manager cycle.
             XChangeWindowAttributes(d,w,1<<9,&mut attrs);
-            XStoreName(d,w,b"LiteFlow indicator\0".as_ptr().cast());
+            XStoreName(d,w,b"Qubit Dictate indicator\0".as_ptr().cast());
             XSelectInput(d,w,EVENT_MASK);
             let mut shape:Vec<Rect>=(0..SIZE).map(|y|{
                 let dy=y as f64+0.5-SIZE as f64/2.0;
