@@ -160,3 +160,7 @@ If recognition is poor, check the selected microphone and input saturation; dist
 - [Pinned Sherpa-ONNX INT8 model files](https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming/tree/8c3a10fb13408c7a7054f6898958bf1c64a8d6c7).
 - [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) and [Rust API 2.0.3](https://docs.rs/sherpa-onnx/2.0.3/sherpa_onnx/).
 - [QUILL real-speech benchmark](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html).
+
+## License
+
+The application source is MIT-licensed (see [LICENSE](LICENSE)). Third-party dependencies and downloaded model weights retain their own terms; the MIT license does not relicense them. See the upstream model cards and browser model attribution linked above.
