@@ -65,7 +65,7 @@ Wait for the Ready notification, hold **F9** to dictate and release to paste. Pr
 
 Already cloned? Run `git pull --ff-only && bash scripts/install-and-run` from the repository. If F8 belongs to another application, free it in desktop settings before retrying.
 
-**Web app (preview):** after GitHub Pages is enabled for this repository, open the project site and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+**Web app (preview):** after GitHub Pages is enabled for this repository, open [the project site](https://harqer.github.io/LiteFlow/) and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
 
 **Developer build:** `bash install.sh` installs without launching. For a prebuilt executable, obtain the matching revision's trusted Linux build artifact and run `LITEFLOW_PREBUILT=/absolute/path/to/liteflow-rust bash scripts/install-and-run`.
 
