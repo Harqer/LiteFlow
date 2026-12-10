@@ -1,0 +1,25 @@
+name: Web and installer checks
+on:
+  pull_request:
+  push:
+    branches: [main, feat/qubit-dictate-launch]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Shell syntax
+        run: bash -n install.sh scripts/install-and-run scripts/qubit-dictate
+      - name: Browser module syntax
+        run: |
+          for file in docs/app.js docs/asr-worker.js docs/sw.js; do
+            node --input-type=module --check < "$file"
+          done
+      - name: Manifest and shell assets
+        run: |
+          node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync("docs/manifest.webmanifest"));if(m.display!=="standalone")throw Error("Not standalone");for(const i of m.icons)fs.accessSync("docs/"+i.src);for(const f of ["index.html","style.css","app.js","asr-worker.js","sw.js"])fs.accessSync("docs/"+f);'
