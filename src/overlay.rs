@@ -142,15 +142,17 @@ impl Overlay {
                 last_frame:Instant::now(),frame:0,shown_feedback:0,feedback_since:Instant::now()})
         }
     }
-    fn move_drag(&mut self,drag:Drag,root:(i32,i32)){
+    fn move_drag(&mut self,drag:Drag,root:(i32,i32))->bool{
         let (x,y)=drag.target(root,self.width,self.height);
         if (x,y)!=(self.x,self.y){
             self.x=x;self.y=y;
             unsafe{XMoveWindow(self.d,self.w,x,y);}
-        }
+            true
+        }else{false}
     }
     pub fn tick(&mut self,state:u8,level:u8,feedback:u8){
         let mut expose=false;
+        let mut moved=false;
         unsafe{
             // The same control thread services F9 and the socket. Bound pointer
             // work so a continuous stream of motion cannot starve those handlers.
@@ -168,12 +170,12 @@ impl Overlay {
                         self.drag=Some(Drag{offset:(p.x,p.y),origin:(self.x,self.y)});
                     },
                     MOTION if p.same_screen!=0=>if let Some(drag)=self.drag{
-                        self.move_drag(drag,(p.x_root,p.y_root));
+                        moved|=self.move_drag(drag,(p.x_root,p.y_root));
                     },
                     RELEASE if p.button==1=>if let Some(drag)=self.drag.take(){
                         // Use the release coordinates even if the server coalesced
                         // the last motion event; a plain click must not rewrite state.
-                        if p.same_screen!=0{self.move_drag(drag,(p.x_root,p.y_root));}
+                        if p.same_screen!=0{moved|=self.move_drag(drag,(p.x_root,p.y_root));}
                         if (self.x,self.y)!=drag.origin{
                             if let Some(path)=&self.position{let _=std::fs::write(path,format!("{} {}\n",self.x,self.y));}
                         }
@@ -181,7 +183,7 @@ impl Overlay {
                     _=>{}
                 }
             }
-            XFlush(self.d);
+            if moved{XFlush(self.d);}
         }
         if feedback!=self.shown_feedback{self.shown_feedback=feedback;self.feedback_since=Instant::now();}
         let notice=if state==super::READY && self.feedback_since.elapsed()<Duration::from_secs(3){feedback}else{0};
