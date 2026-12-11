@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "Qubit Dictate",
-  "short_name": "Qubit Dictate",
+  "name": "LiteFlow",
+  "short_name": "LiteFlow",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

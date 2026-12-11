@@ -26,7 +26,7 @@ else
     echo "Unsupported desktop shortcut backend: $desktop" >&2
     exit 1
 fi
-# Retire only the old Qubit Dictate listener, not unrelated keyboard applications.
+# Retire only the old LiteFlow listener, not unrelated keyboard applications.
 while read -r pid; do
     [[ -r /proc/$pid/cmdline ]] || continue
     args=()

@@ -105,7 +105,7 @@ fi
 bash scripts/install-desktop-controls
 install -m 755 "$candidate" "$bin.new"
 mv -f -- "$bin.new" "$bin"
-install -m 755 scripts/qubit-dictate "$HOME/.local/bin/qubit-dictate"
+install -m 755 scripts/liteflow "$HOME/.local/bin/liteflow"
 install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
 printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"

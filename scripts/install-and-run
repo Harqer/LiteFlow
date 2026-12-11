@@ -20,4 +20,4 @@ if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   fi
 fi
 bash install.sh
-"$HOME/.local/bin/qubit-dictate"
+"$HOME/.local/bin/liteflow"

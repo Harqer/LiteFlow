@@ -10,7 +10,7 @@ chmod 700 "$state" "$runtime"
 exec 9>"$state/toggle.lock"
 flock -n 9 || exit 0
 notify() {
-    notify-send -a Qubit Dictate "$@" || printf 'Notification failed: %s\n' "$*" >> "$state/launcher.log"
+    notify-send -a LiteFlow "$@" || printf 'Notification failed: %s\n' "$*" >> "$state/launcher.log"
 }
 status() { timeout 3s "$bin" status 2>/dev/null; }
 # The daemon holds this lock until its model and X11 connection are released.
@@ -24,7 +24,7 @@ if ! flock -n 8; then
     if timeout 10s "$bin" quit >/dev/null 2>>"$state/launcher.log" && flock -w 15 8; then
         : # Overlay disappears after verified shutdown.
     else
-        notify -u critical "Qubit Dictate" "Shutdown not confirmed; see launcher.log."
+        notify -u critical "LiteFlow" "Shutdown not confirmed; see launcher.log."
         exit 1
     fi
     exit 0
@@ -32,7 +32,7 @@ fi
 flock -u 8
 # Never attempt to launch over a legacy daemon that does not use our lock.
 if current=$(status) && [[ "$current" != *'"state":"stopped"'* ]]; then
-    notify -u critical "Qubit Dictate" "Older daemon active; finish the desktop upgrade first."
+    notify -u critical "LiteFlow" "Older daemon active; finish the desktop upgrade first."
     exit 1
 fi
 
@@ -45,5 +45,5 @@ for ((i=0;i<100;i++)); do
     flock -u 8
     sleep 0.05
 done
-notify -u critical "Qubit Dictate startup failed" "Check daemon.log."
+notify -u critical "LiteFlow startup failed" "Check daemon.log."
 exit 1

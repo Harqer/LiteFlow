@@ -2,7 +2,7 @@
 set -euo pipefail
 bin="$HOME/.local/bin/liteflow-rust"
 if "$bin" status >/dev/null 2>&1; then
-  echo 'Qubit Dictate is already running.'
+  echo 'LiteFlow is already running.'
 else
   "$HOME/.local/bin/liteflow-toggle"
 fi

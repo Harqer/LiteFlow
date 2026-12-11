@@ -380,7 +380,7 @@ fn notify(title: &str, detail: &str) {
     if matches!(env::var("LITEFLOW_NOTIFY").as_deref(), Ok("0")){return;}
     let title=title.to_owned(); let detail=detail.to_owned();
     thread::spawn(move || {
-        let result=Command::new("notify-send").args(["-a","Qubit Dictate","-t","1600",&title,&detail])
+        let result=Command::new("notify-send").args(["-a","LiteFlow","-t","1600",&title,&detail])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         if !matches!(result,Ok(s) if s.success()){log(&json!({"event":"notification_failed","title":title}));}
     });
@@ -477,14 +477,14 @@ fn status_json(s:u8)->Value {
 fn acquire_daemon_lock(p:&std::path::Path)->Result<fs::File>{
     let file=fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(p)?;
     if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0 {
-        bail!("Qubit Dictate already running or starting");
+        bail!("LiteFlow already running or starting");
     }
     Ok(file)
 }
 fn bind_control(p:&std::path::Path)->Result<UnixListener>{
     if p.exists(){
         match UnixStream::connect(p){
-            Ok(mut c)=>{let _=c.write_all(b"status");bail!("Qubit Dictate already running (legacy socket)");},
+            Ok(mut c)=>{let _=c.write_all(b"status");bail!("LiteFlow already running (legacy socket)");},
             Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::NotFound)=>{
                 if p.exists(){fs::remove_file(p)?;}
             },
@@ -545,7 +545,7 @@ fn control_loop(listener:UnixListener,phase:Arc<AtomicU8>,pending:Arc<AtomicUsiz
                 }else if latch.owns_recording() && cmd!="quit" {
                     reply(Some(c),&json!({"status":"error","error":"Release F9 to finish the current dictation"}));
                 }else if matches!(state,LOADING|TRANSCRIBING|STOPPING|STOPPED) || pending.load(Ordering::Acquire)>0 {
-                    reply(Some(c),&json!({"status":"error","error":format!("Qubit Dictate is {}",state_name(state)),"state":state_name(state)}));
+                    reply(Some(c),&json!({"status":"error","error":format!("LiteFlow is {}",state_name(state)),"state":state_name(state)}));
                 }else{queue_request(&tx,&pending,cmd,Some(c));}
             },
             Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{},
@@ -586,7 +586,7 @@ fn daemon(threads: i32) -> Result<()> {
     log(&json!({"event":"model_warmed","warmup_ms":ms(warm.elapsed())}));
     phase.store(READY,Ordering::Release);
     log(&json!({"event":"ready","state":"ready","keyboard":"F9","startup_and_warmup_ms":ms(t.elapsed()),"threads":threads,"rss_kib":mem("VmRSS:")}));
-    notify("Qubit Dictate ready","Hold F9 to dictate; release to paste.");
+    notify("LiteFlow ready","Hold F9 to dictate; release to paste.");
     let mut active:Option<Session<'_>>=None;
     loop{
         match rx.try_recv(){
@@ -665,7 +665,7 @@ fn client(cmd: &str) -> Result<()> {
         Err(e) if cmd=="status" && matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::ConnectionRefused)=>{
             println!("{}",json!({"state":"stopped","status":"stopped"}));bail!("Daemon is stopped");
         },
-        Err(e)=>return Err(e).context("Daemon is not running; press F8 to start Qubit Dictate")
+        Err(e)=>return Err(e).context("Daemon is not running; press F8 to start LiteFlow")
     };
     c.set_read_timeout(Some(Duration::from_secs(120)))?; c.write_all(cmd.as_bytes())?; c.shutdown(std::net::Shutdown::Write)?;
     let mut response=String::new(); c.read_to_string(&mut response)?; let mut v: Value=serde_json::from_str(&response)?; v["client_roundtrip_ms"]=json!(ms(t.elapsed())); println!("{v}");
@@ -735,7 +735,7 @@ fn dictate_file(path: &str, threads: i32) -> Result<()> {
     d.finish()?;
     let text=format_recognition(&d.text);
     if text.trim().is_empty(){bail!("No speech recognized; no text inserted");}
-    eprintln!("Click the target text field within five seconds. Qubit Dictate will insert, not submit.");
+    eprintln!("Click the target text field within five seconds. LiteFlow will insert, not submit.");
     thread::sleep(Duration::from_secs(5));
     let target=window();
     let status=paste(&text,&target)?;

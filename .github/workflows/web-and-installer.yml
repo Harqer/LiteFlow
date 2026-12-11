@@ -15,7 +15,7 @@ jobs:
           node-version: '22'
       - name: Shell syntax
         run: |
-          for file in install.sh scripts/install-and-run scripts/qubit-dictate; do bash -n "$file" || exit; done
+          for file in install.sh scripts/install-and-run scripts/liteflow; do bash -n "$file" || exit; done
       - name: Browser module syntax
         run: |
           for file in docs/app.js docs/asr-worker.js docs/sw.js; do
