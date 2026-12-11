@@ -8,7 +8,11 @@ const EXPOSE:c_int=12;
 const PRESS:c_int=4;
 const RELEASE:c_int=5;
 const MOTION:c_int=6;
-const EVENT_MASK:c_long=(1<<15)|(1<<2)|(1<<3)|(1<<6);
+// X11 automatically grabs the pointer from ButtonPress until the buttons are
+// released. Only request motion while button 1 is held; never grab the keyboard.
+const EVENT_MASK:c_long=(1<<15)|(1<<2)|(1<<3)|(1<<8);
+const XC_FLEUR:c_uint=52;
+const MAX_EVENTS_PER_TICK:usize=64;
 #[repr(C)]
 struct Attributes {
     background_pixmap:c_ulong,background_pixel:c_ulong,border_pixmap:c_ulong,border_pixel:c_ulong,
@@ -37,6 +41,9 @@ extern "C" {
     fn XChangeWindowAttributes(d:*mut Display,w:c_ulong,mask:c_ulong,a:*mut Attributes)->c_int;
     fn XStoreName(d:*mut Display,w:c_ulong,name:*const c_char)->c_int;
     fn XSelectInput(d:*mut Display,w:c_ulong,mask:c_long)->c_int;
+    fn XCreateFontCursor(d:*mut Display,shape:c_uint)->c_ulong;
+    fn XDefineCursor(d:*mut Display,w:c_ulong,cursor:c_ulong)->c_int;
+    fn XFreeCursor(d:*mut Display,cursor:c_ulong)->c_int;
     fn XMapRaised(d:*mut Display,w:c_ulong)->c_int;
     fn XMoveWindow(d:*mut Display,w:c_ulong,x:c_int,y:c_int)->c_int;
     fn XDestroyWindow(d:*mut Display,w:c_ulong)->c_int;
@@ -68,7 +75,7 @@ const AMBER:c_ulong=0xffd18b;
 const RED:c_ulong=0xff8a8a;
 pub struct Overlay {
     d:*mut Display,w:c_ulong,buffer:c_ulong,gc:Gc,
-    x:c_int,y:c_int,width:c_int,height:c_int,drag:Option<(c_int,c_int)>,
+    x:c_int,y:c_int,width:c_int,height:c_int,drag:Option<Drag>,
     position:Option<PathBuf>,last:Option<(u8,u8)>,last_frame:Instant,frame:u32,
     shown_feedback:u8,feedback_since:Instant,
 }
@@ -84,6 +91,16 @@ fn position_path()->Option<PathBuf>{
 }
 fn clamp_pos(x:i32,y:i32,w:i32,h:i32)->(i32,i32){
     (x.clamp(0,(w-SIZE).max(0)),y.clamp(0,(h-SIZE).max(0)))
+}
+#[derive(Clone,Copy)]
+struct Drag {
+    offset:(i32,i32),
+    origin:(i32,i32),
+}
+impl Drag {
+    fn target(self,root:(i32,i32),width:i32,height:i32)->(i32,i32){
+        clamp_pos(root.0-self.offset.0,root.1-self.offset.1,width,height)
+    }
 }
 impl Overlay {
     pub fn open()->Result<Self>{
@@ -106,6 +123,9 @@ impl Overlay {
             XChangeWindowAttributes(d,w,1<<9,&mut attrs);
             XStoreName(d,w,b"LiteFlow indicator\0".as_ptr().cast());
             XSelectInput(d,w,EVENT_MASK);
+            // A native move cursor makes the existing circular surface discoverable.
+            let cursor=XCreateFontCursor(d,XC_FLEUR);
+            if cursor!=0{XDefineCursor(d,w,cursor);XFreeCursor(d,cursor);}
             let mut shape:Vec<Rect>=(0..SIZE).map(|y|{
                 let dy=y as f64+0.5-SIZE as f64/2.0;
                 let span=((SIZE as f64/2.0).powi(2)-dy*dy).sqrt();
@@ -122,10 +142,22 @@ impl Overlay {
                 last_frame:Instant::now(),frame:0,shown_feedback:0,feedback_since:Instant::now()})
         }
     }
+    fn move_drag(&mut self,drag:Drag,root:(i32,i32))->bool{
+        let (x,y)=drag.target(root,self.width,self.height);
+        if (x,y)!=(self.x,self.y){
+            self.x=x;self.y=y;
+            unsafe{XMoveWindow(self.d,self.w,x,y);}
+            true
+        }else{false}
+    }
     pub fn tick(&mut self,state:u8,level:u8,feedback:u8){
         let mut expose=false;
+        let mut moved=false;
         unsafe{
-            while XPending(self.d)>0 {
+            // The same control thread services F9 and the socket. Bound pointer
+            // work so a continuous stream of motion cannot starve those handlers.
+            for _ in 0..MAX_EVENTS_PER_TICK {
+                if XPending(self.d)==0{break;}
                 let mut raw=[0 as c_long;24];
                 XNextEvent(self.d,raw.as_mut_ptr().cast());
                 let kind=*raw.as_ptr().cast::<c_int>();
@@ -133,17 +165,25 @@ impl Overlay {
                 if !matches!(kind,PRESS|RELEASE|MOTION){continue;}
                 let p=&*raw.as_ptr().cast::<PointerEvent>();
                 match kind {
-                    PRESS if p.button==1=>self.drag=Some((p.x_root-self.x,p.y_root-self.y)),
-                    MOTION=>if let Some((dx,dy))=self.drag{
-                        (self.x,self.y)=clamp_pos(p.x_root-dx,p.y_root-dy,self.width,self.height);
-                        XMoveWindow(self.d,self.w,self.x,self.y);XFlush(self.d);
+                    PRESS if p.button==1 && p.same_screen!=0=>{
+                        // Event-local coordinates retain the exact point grabbed.
+                        self.drag=Some(Drag{offset:(p.x,p.y),origin:(self.x,self.y)});
                     },
-                    RELEASE if p.button==1=>if self.drag.take().is_some(){
-                        if let Some(path)=&self.position{let _=std::fs::write(path,format!("{} {}\n",self.x,self.y));}
+                    MOTION if p.same_screen!=0=>if let Some(drag)=self.drag{
+                        moved|=self.move_drag(drag,(p.x_root,p.y_root));
+                    },
+                    RELEASE if p.button==1=>if let Some(drag)=self.drag.take(){
+                        // Use the release coordinates even if the server coalesced
+                        // the last motion event; a plain click must not rewrite state.
+                        if p.same_screen!=0{moved|=self.move_drag(drag,(p.x_root,p.y_root));}
+                        if (self.x,self.y)!=drag.origin{
+                            if let Some(path)=&self.position{let _=std::fs::write(path,format!("{} {}\n",self.x,self.y));}
+                        }
                     },
                     _=>{}
                 }
             }
+            if moved{XFlush(self.d);}
         }
         if feedback!=self.shown_feedback{self.shown_feedback=feedback;self.feedback_since=Instant::now();}
         let notice=if state==super::READY && self.feedback_since.elapsed()<Duration::from_secs(3){feedback}else{0};
@@ -194,4 +234,16 @@ mod tests{
     use super::*;
     #[test] fn voice_bars_follow_level(){assert_eq!(heights(0),[3;5]);assert!(heights(255)[2]>heights(40)[2]);assert!(heights(255)[2]<=26);}
     #[test] fn position_stays_visible(){assert_eq!(clamp_pos(-2,2000,800,600),(0,548));}
+    #[test] fn drag_preserves_grab_offset_and_final_release(){
+        let drag=Drag{offset:(12,20),origin:(720,472)};
+        assert_eq!(drag.target((732,492),800,600),drag.origin);
+        assert_eq!(drag.target((312,220),800,600),(300,200));
+        assert_eq!(drag.target((212,120),800,600),(200,100));
+    }
+    #[test] fn drag_clamps_edges_and_small_displays(){
+        let drag=Drag{offset:(26,26),origin:(0,0)};
+        assert_eq!(drag.target((0,0),800,600),(0,0));
+        assert_eq!(drag.target((800,600),800,600),(748,548));
+        assert_eq!(drag.target((50,50),40,40),(0,0));
+    }
 }
