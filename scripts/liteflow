@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin="$HOME/.local/bin/liteflow-rust"
+if "$bin" status >/dev/null 2>&1; then
+  echo 'LiteFlow is already running.'
+else
+  "$HOME/.local/bin/liteflow-toggle"
+fi
+echo 'Wait for the ready notification. Hold F9 to dictate, release to paste. F8 stops the app.'

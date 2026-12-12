@@ -3,6 +3,9 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then echo 'Installer targets x86_64 Linux.' >&2; exit 1; fi
 if [[ $EUID == 0 ]]; then echo 'Run as your desktop user, not root.' >&2; exit 1; fi
+if [[ -z ${DISPLAY:-} || ${XDG_SESSION_TYPE:-x11} == wayland ]]; then echo 'An X11 desktop session is required.' >&2; exit 1; fi
+desktop="${XDG_CURRENT_DESKTOP:-}"
+case "${desktop,,}" in *xfce*|*cinnamon*) ;; *) echo 'Supported desktops: XFCE or Cinnamon.' >&2; exit 1;; esac
 # Fail early instead of filling the home partition with compiler artifacts.
 # This is a conservative floor, not a guarantee of total build size.
 data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
@@ -17,7 +20,9 @@ check_space() {
   fi
 }
 check_space "$data" 1048576
-packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin libasound2t64 libx11-6 libxext6 x11-utils util-linux procps)
+alsa=libasound2t64
+if ! apt-cache show "$alsa" 2>/dev/null | grep '^Package:' >/dev/null; then alsa=libasound2; fi
+packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin "$alsa" libx11-6 libxext6 x11-utils util-linux procps)
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
   check_space "${CARGO_HOME:-$HOME/.cargo}" 2097152
@@ -100,10 +105,11 @@ fi
 bash scripts/install-desktop-controls
 install -m 755 "$candidate" "$bin.new"
 mv -f -- "$bin.new" "$bin"
+install -m 755 scripts/liteflow "$HOME/.local/bin/liteflow"
 install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
 printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
-printf 'Model files: 663043117 bytes (about 632 MiB)\\n'
+printf 'Model files: 663043117 bytes (about 632 MiB)\n'
 if [[ -d "$data/model" ]]; then
   printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"
 fi

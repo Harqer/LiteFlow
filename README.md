@@ -1,10 +1,10 @@
-# LiteFlow — Private, Offline AI Voice Dictation for Linux
+# LiteFlow — Private AI Voice Typing
 
 LiteFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
 
 Unlike a hosted speech recognition API, LiteFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
 
-**Platform:** Linux x86-64, X11 (tested on Linux Mint XFCE). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
+**Native platform:** Linux x86-64, X11 (tested on Linux Mint XFCE; Cinnamon shortcut support is implemented). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
 
 ## Why Parakeet instead of Whisper or Moonshine?
 
@@ -47,26 +47,25 @@ Speech recognition      PASS (nonempty transcript)
 
 A subsequent running-daemon status check reported approximately 795 MiB resident memory and 3.57 ms control-socket round-trip time. Socket latency is not transcription latency. The daemon keeps the model resident to avoid repeating cold initialization. The single-clip smoke test does not establish WER or a typical/p95 response time. Two-thread performance and accuracy on diverse live dictation remain to be measured.
 
-## Install
+## Install and run
 
-Linux x86-64, X11, XFCE. Run as your desktop user (sudo is only used for missing apt dependencies).
-
-```bash
-git clone https://github.com/Harqer/LiteFlow.git
-cd LiteFlow
-bash install.sh
-```
-
-For a source build, install stable Rust via [rustup](https://rustup.rs/) first. To avoid a local compilation, download the `liteflow-parakeet-linux-x86_64` artifact from a successful **matching revision** of the [Linux build](https://github.com/Harqer/LiteFlow/actions), then:
+**Linux desktop:** x86-64, apt-based Linux, X11, XFCE or Cinnamon. Run in your desktop session as a regular user. Git and internet access are required for first setup. The installer can install Rust, request sudo for system dependencies, build and test the application, and download about 632 MiB of model files.
 
 ```bash
-gh run download RUN_ID -R Harqer/LiteFlow \
-  -n liteflow-parakeet-linux-x86_64 -D prebuilt
-chmod +x prebuilt/liteflow-rust
-LITEFLOW_PREBUILT="$PWD/prebuilt/liteflow-rust" bash install.sh
+git clone https://github.com/Harqer/LiteFlow.git && cd LiteFlow && bash scripts/install-and-run
 ```
 
-Replace RUN_ID with the successful run ID. Artifacts expire after three days. The installer reuses existing model files of the expected sizes, smoke-tests inference, installs the executable and launchers, migrates the old F9 listener, and registers F8. It does not start the model at login. If F8 already belongs to another application, the installer reports the conflict rather than silently replacing that binding.
+Wait for the Ready notification, hold **F9** to dictate and release to paste. Press **F8** to stop or restart. To start without reinstalling:
+
+```bash
+~/.local/bin/liteflow
+```
+
+Already cloned? Run `git pull --ff-only && bash scripts/install-and-run` from the repository. If F8 belongs to another application, free it in desktop settings before retrying.
+
+**Web app (preview):** after GitHub Pages is enabled for this repository, open [the project site](https://harqer.github.io/LiteFlow/) and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+
+**Developer build:** `bash install.sh` installs without launching. For a prebuilt executable, obtain the matching revision's trusted Linux build artifact and run `LITEFLOW_PREBUILT=/absolute/path/to/liteflow-rust bash scripts/install-and-run`.
 
 ## Keyboard controls
 
@@ -159,3 +158,7 @@ If recognition is poor, check the selected microphone and input saturation; dist
 - [Pinned Sherpa-ONNX INT8 model files](https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming/tree/8c3a10fb13408c7a7054f6898958bf1c64a8d6c7).
 - [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) and [Rust API 2.0.3](https://docs.rs/sherpa-onnx/2.0.3/sherpa_onnx/).
 - [QUILL real-speech benchmark](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html).
+
+## License
+
+The application source is MIT-licensed (see [LICENSE](LICENSE)). Third-party dependencies and downloaded model weights retain their own terms; the MIT license does not relicense them. See the upstream model cards and browser model attribution linked above.
