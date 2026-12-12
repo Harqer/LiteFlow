@@ -21,7 +21,7 @@ check_space() {
 }
 check_space "$data" 1048576
 alsa=libasound2t64
-if ! apt-cache show "$alsa" 2>/dev/null | grep -q '^Package:'; then alsa=libasound2; fi
+if ! apt-cache show "$alsa" 2>/dev/null | grep '^Package:' >/dev/null; then alsa=libasound2; fi
 packages=(curl ca-certificates xclip xdotool python3 pulseaudio-utils libnotify-bin "$alsa" libx11-6 libxext6 x11-utils util-linux procps)
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then
   check_space "${CARGO_TARGET_DIR:-$PWD/target}" 2097152
