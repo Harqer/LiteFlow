@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then echo 'Installer targets x86_64 Linux.' >&2; exit 1; fi
+launch=1
+if [[ ${1:-} == --no-launch ]]; then launch=0; shift; fi
+if (( $# )); then echo "Usage: bash install.sh [--no-launch]" >&2; exit 1; fi
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then echo 'Native setup requires x86-64 Linux. Use the web app: https://harqer.github.io/LiteFlow/' >&2; exit 1; fi
 if [[ $EUID == 0 ]]; then echo 'Run as your desktop user, not root.' >&2; exit 1; fi
 if [[ -z ${DISPLAY:-} || ${XDG_SESSION_TYPE:-x11} == wayland ]]; then echo 'An X11 desktop session is required.' >&2; exit 1; fi
 desktop="${XDG_CURRENT_DESKTOP:-}"
 case "${desktop,,}" in *xfce*|*cinnamon*) ;; *) echo 'Supported desktops: XFCE or Cinnamon.' >&2; exit 1;; esac
+command -v apt-get >/dev/null || { echo "An apt-based distribution is required." >&2; exit 1; }
 # Fail early instead of filling the home partition with compiler artifacts.
 # This is a conservative floor, not a guarantee of total build size.
 data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
@@ -45,8 +49,12 @@ else
     if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
   fi
   if ! command -v cargo >/dev/null; then
-    echo 'Rust is required. Install via https://rustup.rs/ (stable, default profile), then rerun this installer.' >&2
-    exit 1
+    rustup_script=$(mktemp)
+    trap 'rm -f -- "$rustup_script"' EXIT
+    echo 'Installing Rust (stable, minimal profile).'
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$rustup_script"
+    sh "$rustup_script" -y --profile minimal --default-toolchain stable
+    source "$HOME/.cargo/env"
   fi
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
@@ -122,3 +130,5 @@ if [[ -d "$data/model" ]]; then
   printf 'Obsolete model files detected (not used by ParrotFlow): %s\n' "$data/model"
 fi
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then printf 'Build artifacts remain in %s; remove only this project build output with cargo clean after successful desktop verification if desired.\n' "${CARGO_TARGET_DIR:-$PWD/target}"; fi
+
+if (( launch )); then "$HOME/.local/bin/parrotflow"; fi

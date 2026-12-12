@@ -53,13 +53,13 @@ A subsequent running-daemon status check reported approximately 795 MiB resident
 
 ### Linux desktop
 
-Run this once to install or update and launch ParrotFlow:
+Clone or download the [source from GitHub](https://github.com/Harqer/LiteFlow/tree/feat/parrotflow-rebrand). Open its folder and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Harqer/LiteFlow/feat/parrotflow-rebrand/bootstrap.sh | bash
+bash install.sh
 ```
 
-Setup installs missing dependencies and Rust automatically, builds the app, and downloads the pinned speech model (about 632 MiB). Existing model files are reused. Requires an x86-64 apt-based Linux desktop with X11 and XFCE or Cinnamon. Setup may request sudo for system packages. Review the [setup script](bootstrap.sh) before running it.
+Setup installs missing dependencies and Rust automatically, builds the app, and downloads the pinned speech model (about 632 MiB). Existing model files are reused. Requires an x86-64 apt-based Linux desktop with X11 and XFCE or Cinnamon. Setup may request sudo for system packages. The same command installs, updates and launches ParrotFlow.
 
 Wait for **Ready**, hold **F9** to dictate, and release to paste. Press **F8** to start or stop ParrotFlow after installation.
 
