@@ -119,6 +119,6 @@ done
 printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/parrotflow-rust-benchmark"
 printf 'Model files: 663043117 bytes (about 632 MiB)\n'
 if [[ -d "$data/model" ]]; then
-  printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"
+  printf 'Obsolete model files detected (not used by ParrotFlow): %s\n' "$data/model"
 fi
 if [[ -z ${LITEFLOW_PREBUILT:-} ]]; then printf 'Build artifacts remain in %s; remove only this project build output with cargo clean after successful desktop verification if desired.\n' "${CARGO_TARGET_DIR:-$PWD/target}"; fi

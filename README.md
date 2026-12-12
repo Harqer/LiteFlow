@@ -8,7 +8,7 @@ Unlike a hosted speech recognition API, ParrotFlow runs automatic speech recogni
 
 **Upgrade note:** ParrotFlow was formerly LiteFlow. Existing model, state, runtime directories and `LITEFLOW_*` environment variables remain compatible; the installer switches F8 to the new launcher and installs legacy command aliases. The GitHub repository URL is unchanged.
 
-## Why Parakeet instead of Whisper or Moonshine?
+## Why Parakeet Unified?
 
 Accuracy comes first, followed by response time and resource consumption. NVIDIA Parakeet Unified English 0.6B combines a FastConformer encoder with an RNN-T decoder. ParrotFlow uses its offline INT8 ONNX export to decode complete utterances rather than sacrificing context for early partial text.
 
@@ -65,7 +65,9 @@ Wait for the Ready notification, hold **F9** to dictate and release to paste. Pr
 
 Already cloned? Run `git pull --ff-only && bash scripts/install-and-run` from the repository. If F8 belongs to another application, free it in desktop settings before retrying.
 
-**Web app (preview):** after GitHub Pages is enabled for this repository, open [the project site](https://harqer.github.io/LiteFlow/) and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+**Web app (preview; separate browser model, not installed by the Linux installer):** after GitHub Pages is enabled for this repository, open [the project site](https://harqer.github.io/LiteFlow/) and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+
+**Existing installation:** run `git pull` on your current branch, then `bash update.sh`. This uses the same installer and the same pinned Parakeet model; there are no alternate desktop backends. Old model weights from previous versions are not automatically deleted. The obsolete app-owned directories are `$XDG_DATA_HOME/liteflow-rust/model` and `$XDG_DATA_HOME/liteflow-rust/moonshine-build` (default data root: `~/.local/share`). Check that the active engine is `parakeet-unified-en-0.6b-int8` before removing either. The Moonshine SDK cache may be shared with other applications and is not managed by ParrotFlow.
 
 **Developer build:** `bash install.sh` installs without launching. For a prebuilt executable, obtain the matching revision's trusted Linux build artifact and run `LITEFLOW_PREBUILT=/absolute/path/to/parrotflow-rust bash scripts/install-and-run`.
 

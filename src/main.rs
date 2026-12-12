@@ -370,7 +370,7 @@ fn format_text(raw: &str) -> String {
     out
 }
 // Parakeet already returns cased and punctuated natural language. Do
-// not run the uppercase Zipformer post-processing over its native text.
+// not apply uppercase post-processing over its native text.
 fn format_recognition(raw:&str)->String { raw.trim().to_owned() }
 fn window() -> Option<String> {
     let o = Command::new("xdotool").arg("getactivewindow").output().ok()?;
