@@ -53,7 +53,14 @@ A subsequent running-daemon status check reported approximately 795 MiB resident
 
 ### Linux desktop
 
-Clone or download the [source from GitHub](https://github.com/Harqer/LiteFlow/tree/feat/parrotflow-rebrand). Open its folder and run:
+Clone the default branch from GitHub, then install:
+
+```bash
+git clone https://github.com/Harqer/LiteFlow.git
+cd LiteFlow
+```
+
+From the project folder, run:
 
 ```bash
 bash install.sh

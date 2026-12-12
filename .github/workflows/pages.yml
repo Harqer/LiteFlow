@@ -2,7 +2,7 @@ name: Publish ParrotFlow web app
 on:
   workflow_dispatch:
   push:
-    branches: [main, feat/parrotflow-rebrand]
+    branches: [main]
     paths: ['docs/**', '.github/workflows/pages.yml']
 permissions:
   contents: read
@@ -13,6 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

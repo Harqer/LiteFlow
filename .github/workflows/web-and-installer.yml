@@ -2,7 +2,7 @@ name: Web and installer checks
 on:
   pull_request:
   push:
-    branches: [main, feat/qubit-dictate-launch, feat/parrotflow-rebrand]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -34,7 +34,6 @@ jobs:
         run: |
           node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync("docs/manifest.webmanifest"));if(m.display!=="standalone")throw Error("Not standalone");for(const i of m.icons)fs.accessSync("docs/"+i.src);for(const f of ["index.html","style.css","app.js","asr-worker.js","sw.js"])fs.accessSync("docs/"+f);'
   gitnexus:
-    if: github.head_ref == 'feat/parrotflow-rebrand' || github.ref == 'refs/heads/feat/parrotflow-rebrand'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
