@@ -15,7 +15,16 @@ jobs:
           node-version: '22'
       - name: Shell syntax
         run: |
-          for file in install.sh update.sh benchmark.sh scripts/install-and-run scripts/parrotflow; do bash -n "$file" || exit; done
+          for file in bootstrap.sh install.sh update.sh benchmark.sh scripts/install-and-run scripts/parrotflow; do bash -n "$file" || exit; done
+      - name: Reject unsupported native platforms before downloading
+        run: |
+          mkdir -p "$RUNNER_TEMP/platform-mocks"
+          printf '#!/bin/sh\necho Darwin\n' > "$RUNNER_TEMP/platform-mocks/uname"
+          printf '#!/bin/sh\ntouch "$RUNNER_TEMP/unexpected-download"\nexit 99\n' > "$RUNNER_TEMP/platform-mocks/curl"
+          chmod +x "$RUNNER_TEMP/platform-mocks/"*
+          if PATH="$RUNNER_TEMP/platform-mocks:$PATH" bash bootstrap.sh > "$RUNNER_TEMP/platform-output" 2>&1; then exit 1; fi
+          grep -F 'Use the web app' "$RUNNER_TEMP/platform-output"
+          test ! -e "$RUNNER_TEMP/unexpected-download"
       - name: Browser module syntax
         run: |
           for file in docs/app.js docs/asr-worker.js docs/sw.js; do

@@ -1,5 +1,9 @@
 const $=id=>document.getElementById(id);
 const status=$('status'), transcript=$('transcript');
+const platform=navigator.userAgentData?.platform || navigator.platform || '';
+const nativeLinux=/linux/i.test(platform)&&!/android|cros/i.test(navigator.userAgent);
+$('platform-help').textContent=nativeLinux?'On Linux: use the native installer for system-wide dictation, or install the web app.':'Use the web app for local dictation in your browser. Native system-wide dictation is currently Linux-only.';
+$('native-link').hidden=!nativeLinux;
 let worker, phase='idle', recorder, stream, limit, installPrompt, generation=0;
 const update=(next,message)=>{phase=next;status.textContent=message;$('load').disabled=!['idle','failed'].includes(phase);$('record').disabled=phase!=='ready';$('stop').disabled=phase!=='recording';$('cancel').disabled=!['requesting','recording'].includes(phase);};
 const release=()=>{clearTimeout(limit);stream?.getTracks().forEach(t=>t.stop());stream=null;};

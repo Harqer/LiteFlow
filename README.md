@@ -4,7 +4,7 @@ ParrotFlow is a system-wide English speech-to-text application for Linux desktop
 
 Unlike a hosted speech recognition API, ParrotFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
 
-**Native platform:** Linux x86-64, X11 (tested on Linux Mint XFCE; Cinnamon shortcut support is implemented). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
+**Platforms:** Native system-wide dictation on supported Linux desktops; browser dictation on Linux, macOS and Windows. The browser version does not type into other applications.
 
 **Upgrade note:** ParrotFlow was formerly LiteFlow. Existing model, state, runtime directories and `LITEFLOW_*` environment variables remain compatible; the installer switches F8 to the new launcher and installs legacy command aliases. The GitHub repository URL is unchanged.
 
@@ -24,7 +24,7 @@ Accuracy comes first, followed by response time and resource consumption. NVIDIA
 | Moonshine Tiny | 6.5% | 13.2% | 0.06 | 584 MB |
 | Whisper Tiny | 8.3% | 11.7% | 0.07 | 521 MB |
 
-Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings. These are third-party measurements, not ParrotFlow Linux measurements.
+Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings.
 
 Parakeet Unified had about 51% fewer word errors than Moonshine Tiny on the held-out set, at the cost of more compute and memory. RTF is compute time divided by speech duration; below 1.0 means faster than the audio's duration, not necessarily instant text insertion.
 
@@ -49,29 +49,27 @@ Speech recognition      PASS (nonempty transcript)
 
 A subsequent running-daemon status check reported approximately 795 MiB resident memory and 3.57 ms control-socket round-trip time. Socket latency is not transcription latency. The daemon keeps the model resident to avoid repeating cold initialization. The single-clip smoke test does not establish WER or a typical/p95 response time. Two-thread performance and accuracy on diverse live dictation remain to be measured.
 
-## Install and run
+## Quick start
 
-**Linux desktop:** x86-64, apt-based Linux, X11, XFCE or Cinnamon. Run in your desktop session as a regular user. Git and internet access are required for first setup. The installer can install Rust, request sudo for system dependencies, build and test the application, and download about 632 MiB of model files.
+### Linux desktop
 
-```bash
-git clone https://github.com/Harqer/LiteFlow.git && cd LiteFlow && bash scripts/install-and-run
-```
-
-Wait for the Ready notification, hold **F9** to dictate and release to paste. Press **F8** to stop or restart. To start without reinstalling:
+Run this once to install or update and launch ParrotFlow:
 
 ```bash
-~/.local/bin/parrotflow
+curl -fsSL https://raw.githubusercontent.com/Harqer/LiteFlow/feat/parrotflow-rebrand/bootstrap.sh | bash
 ```
 
-Already cloned? Run `git pull --ff-only && bash scripts/install-and-run` from the repository. If F8 belongs to another application, free it in desktop settings before retrying.
+Setup installs missing dependencies and Rust automatically, builds the app, and downloads the pinned speech model (about 632 MiB). Existing model files are reused. Requires an x86-64 apt-based Linux desktop with X11 and XFCE or Cinnamon. Setup may request sudo for system packages. Review the [setup script](bootstrap.sh) before running it.
 
-**Web app (preview; separate browser model, not installed by the Linux installer):** after GitHub Pages is enabled for this repository, open [the project site](https://harqer.github.io/LiteFlow/) and select **Load speech model**, then **Start recording**. Use the browser's Install app / Add to Home Screen menu where supported. The web app uses a separate Parakeet TDT v2 ONNX export through Transformers.js; it transcribes locally into its own text area and cannot paste system-wide. Initial runtime and weights require internet access. Offline availability depends on cached resources. See [browser model and attribution](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4).
+Wait for **Ready**, hold **F9** to dictate, and release to paste. Press **F8** to start or stop ParrotFlow after installation.
 
-**Existing installation:** run `git pull` on your current branch, then `bash update.sh`. This uses the same installer and the same pinned Parakeet model; there are no alternate desktop backends. Old model weights from previous versions are not automatically deleted. The obsolete app-owned directories are `$XDG_DATA_HOME/liteflow-rust/model` and `$XDG_DATA_HOME/liteflow-rust/moonshine-build` (default data root: `~/.local/share`). Check that the active engine is `parakeet-unified-en-0.6b-int8` before removing either. The Moonshine SDK cache may be shared with other applications and is not managed by ParrotFlow.
+### Windows, macOS and Linux (web app)
 
-**Developer build:** `bash install.sh` installs without launching. For a prebuilt executable, obtain the matching revision's trusted Linux build artifact and run `LITEFLOW_PREBUILT=/absolute/path/to/parrotflow-rust bash scripts/install-and-run`.
+Open [ParrotFlow](https://harqer.github.io/LiteFlow/) in a compatible browser once the GitHub Pages deployment is available. Select **Install web app** (or the browser's install menu) to add it as an application, then load the speech model and record.
 
-## Keyboard controls
+The web app uses [Parakeet TDT v2](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4) locally and supports recording, transcription and copying text. Native Windows/macOS global hotkeys and automatic paste are not supported. Initial model downloads require internet access.
+
+## Linux keyboard controls
 
 | Key | Action |
 |---|---|
@@ -105,7 +103,7 @@ Status reports loading, ready (idle), recording, transcribing, stopping or stopp
 - Live daemon telemetry records timing and signal statistics, not transcript text. Explicit benchmark/probe commands can display or save transcripts locally.
 - Downloads and system package installation need internet access; offline operation begins once setup completes.
 
-## Developer architecture: how local voice-to-text works
+## Architecture
 
 ```text
 XFCE F8 -> launcher -> persistent Rust daemon
@@ -119,9 +117,7 @@ XFCE F8 -> launcher -> persistent Rust daemon
     -> X11 focus check -> clipboard + paste shortcut
 ```
 
-Rust handles orchestration and audio capture without a garbage-collected runtime. Sherpa-ONNX supplies native inference bindings; neural-network kernels are not reimplemented in Rust. This preserves the existing low-overhead desktop integration rather than claiming a language alone improves WER.
-
-The decoder receives full utterances up to 30 seconds. Longer dictations split near a quieter boundary between 25 and 30 seconds; the session limit is 120 seconds, with explicit failure rather than silent truncation. The selected ONNX export is offline-final, not live streaming, despite the upstream model supporting both modes. No extra VAD or generative text rewriting model is installed. Terminal text is flattened and no Enter is sent.
+Rust manages audio capture and desktop controls; Sherpa-ONNX runs Parakeet inference. Audio is processed after release, with longer recordings split at quiet boundaries (30-second segments, 120-second session limit). No additional speech or text-generation model is installed by the desktop app.
 
 ### Reproduce terminal benchmarks
 
