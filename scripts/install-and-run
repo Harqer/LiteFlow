@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Compatibility entry point. The root installer now installs and launches.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+exec bash install.sh "$@"

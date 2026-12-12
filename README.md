@@ -1,14 +1,16 @@
-# LiteFlow — Private, Offline AI Voice Dictation for Linux
+# ParrotFlow — Private AI Voice Typing
 
-LiteFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
+ParrotFlow is a system-wide English speech-to-text application for Linux desktops, written in Rust and powered by NVIDIA Parakeet Unified 0.6B. Dictate into your focused text editor, IDE, browser, AI chat, email composer or terminal without sending microphone audio to a cloud transcription service.
 
-Unlike a hosted speech recognition API, LiteFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
+Unlike a hosted speech recognition API, ParrotFlow runs automatic speech recognition (ASR) directly on your computer using a single quantized model and CPU inference. It preserves punctuation and capitalization, inserts text without pressing Enter, and requires no subscription, API key, Python inference environment, GPU or ongoing internet connection.
 
-**Platform:** Linux x86-64, X11 (tested on Linux Mint XFCE). Wayland and other operating systems are not supported by this build. Text insertion requires an application that accepts the configured paste shortcut; secure fields and custom widgets may behave differently.
+**Platforms:** Native system-wide dictation on supported Linux desktops; browser dictation on Linux, macOS and Windows. The browser version does not type into other applications.
 
-## Why Parakeet instead of Whisper or Moonshine?
+**Upgrade note:** ParrotFlow was formerly LiteFlow. Existing model, state, runtime directories and `LITEFLOW_*` environment variables remain compatible; the installer switches F8 to the new launcher and installs legacy command aliases. The GitHub repository URL is unchanged.
 
-Accuracy comes first, followed by response time and resource consumption. NVIDIA Parakeet Unified English 0.6B combines a FastConformer encoder with an RNN-T decoder. LiteFlow uses its offline INT8 ONNX export to decode complete utterances rather than sacrificing context for early partial text.
+## Why Parakeet Unified?
+
+Accuracy comes first, followed by response time and resource consumption. NVIDIA Parakeet Unified English 0.6B combines a FastConformer encoder with an RNN-T decoder. ParrotFlow uses its offline INT8 ONNX export to decode complete utterances rather than sacrificing context for early partial text.
 
 ### Published English speech recognition benchmark (October 22, 2026)
 
@@ -22,13 +24,13 @@ Accuracy comes first, followed by response time and resource consumption. NVIDIA
 | Moonshine Tiny | 6.5% | 13.2% | 0.06 | 584 MB |
 | Whisper Tiny | 8.3% | 11.7% | 0.07 | 521 MB |
 
-Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings. These are third-party measurements, not LiteFlow Linux measurements.
+Source: [QUILL real-speech benchmark, 2026-10-22](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html). One CPU thread, Windows 11, Intel Core Ultra 7 265H, 64 GB RAM; 101 held-out English audiobook recordings and 200 FLEURS English recordings.
 
 Parakeet Unified had about 51% fewer word errors than Moonshine Tiny on the held-out set, at the cost of more compute and memory. RTF is compute time divided by speech duration; below 1.0 means faster than the audio's duration, not necessarily instant text insertion.
 
 NVIDIA's [official model card](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) also reports offline WER of 5.91% versus 6.04% for Parakeet TDT v2 and 6.92% for Nemotron Speech Streaming on its OpenASR evaluation. Different datasets, runtimes and quantization can change rankings; no universal accuracy claim is made.
 
-### Actual LiteFlow terminal benchmark (Linux Mint, December 2026)
+### Actual ParrotFlow terminal benchmark (Linux Mint, December 2026)
 
 One installation smoke test using the pinned Parakeet human-speech WAV and a single CPU inference thread produced the following observed results (rounded; paths and transcript omitted):
 
@@ -47,47 +49,53 @@ Speech recognition      PASS (nonempty transcript)
 
 A subsequent running-daemon status check reported approximately 795 MiB resident memory and 3.57 ms control-socket round-trip time. Socket latency is not transcription latency. The daemon keeps the model resident to avoid repeating cold initialization. The single-clip smoke test does not establish WER or a typical/p95 response time. Two-thread performance and accuracy on diverse live dictation remain to be measured.
 
-## Install
+## Quick start
 
-Linux x86-64, X11, XFCE. Run as your desktop user (sudo is only used for missing apt dependencies).
+### Linux desktop
+
+Clone the default branch from GitHub, then install:
 
 ```bash
 git clone https://github.com/Harqer/LiteFlow.git
 cd LiteFlow
+```
+
+From the project folder, run:
+
+```bash
 bash install.sh
 ```
 
-For a source build, install stable Rust via [rustup](https://rustup.rs/) first. To avoid a local compilation, download the `liteflow-parakeet-linux-x86_64` artifact from a successful **matching revision** of the [Linux build](https://github.com/Harqer/LiteFlow/actions), then:
+Setup installs missing dependencies and Rust automatically, builds the app, and downloads the pinned speech model (about 632 MiB). Existing model files are reused. Requires an x86-64 apt-based Linux desktop with X11 and XFCE or Cinnamon. Setup may request sudo for system packages. The same command installs, updates and launches ParrotFlow.
 
-```bash
-gh run download RUN_ID -R Harqer/LiteFlow \
-  -n liteflow-parakeet-linux-x86_64 -D prebuilt
-chmod +x prebuilt/liteflow-rust
-LITEFLOW_PREBUILT="$PWD/prebuilt/liteflow-rust" bash install.sh
-```
+Wait for **Ready**, hold **F9** to dictate, and release to paste. Press **F8** to start or stop ParrotFlow after installation.
 
-Replace RUN_ID with the successful run ID. Artifacts expire after three days. The installer reuses existing model files of the expected sizes, smoke-tests inference, installs the executable and launchers, migrates the old F9 listener, and registers F8. It does not start the model at login. If F8 already belongs to another application, the installer reports the conflict rather than silently replacing that binding.
+### Windows, macOS and Linux (web app)
 
-## Keyboard controls
+Open [ParrotFlow](https://harqer.github.io/LiteFlow/) in a compatible browser once the GitHub Pages deployment is available. Select **Install web app** (or the browser's install menu) to add it as an application, then load the speech model and record.
+
+The web app uses [Parakeet TDT v2](https://huggingface.co/ysdede/parakeet-tdt-0.6b-v2-onnx-tfjs4) locally and supports recording, transcription and copying text. Native Windows/macOS global hotkeys and automatic paste are not supported. Initial model downloads require internet access.
+
+## Linux keyboard controls
 
 | Key | Action |
 |---|---|
-| F8 | Start LiteFlow and load Parakeet; wait for the ready notification. |
+| F8 | Start ParrotFlow and load Parakeet; wait for the ready notification. |
 | F9 (hold) | Record into the currently focused application. |
 | F9 (release) | Transcribe locally and paste. |
-| F8 again | Stop LiteFlow and release model memory and the F9 grab. |
+| F8 again | Stop ParrotFlow and release model memory and the F9 grab. |
 
-F9 is registered natively by the Rust daemon, not by an external executable. It is available only while LiteFlow is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
+F9 is registered natively by the Rust daemon, not by an external executable. It is available only while ParrotFlow is running. Startup verifies the model, X11 key grab and floating indicator before issuing one readiness notification. The 52-pixel draggable circular indicator stays above the desktop without taking keyboard focus. Its five bars reflect actual microphone RMS while recording; an animated arc shows model loading or transcription; it returns to a static waveform after paste dispatch. A brief amber clipboard symbol indicates manual paste is needed, and a red exclamation indicates an error. Drag it to relocate it; the position is saved locally. F8 shutdown removes the indicator. Routine recording, transcription and shutdown do not generate desktop notifications. The default F8 launcher uses two CPU threads (configurable through LITEFLOW_THREADS). If the model is loading or transcribing, F8 leaves that operation intact; the indicator shows the busy state.
 
 To check the current state or control the daemon manually:
 
 ```bash
-~/.local/bin/liteflow-rust status
-~/.local/bin/liteflow-toggle
-~/.local/bin/liteflow-rust start
-~/.local/bin/liteflow-rust stop
-~/.local/bin/liteflow-rust cancel
-~/.local/bin/liteflow-rust quit
+~/.local/bin/parrotflow-rust status
+~/.local/bin/parrotflow-toggle
+~/.local/bin/parrotflow-rust start
+~/.local/bin/parrotflow-rust stop
+~/.local/bin/parrotflow-rust cancel
+~/.local/bin/parrotflow-rust quit
 ```
 
 Status reports loading, ready (idle), recording, transcribing, stopping or stopped. The optional Ctrl+Alt+D recording toggle from an older installation can coexist, but cannot interrupt a recording owned by F9. No terminal is needed for normal operation.
@@ -98,11 +106,11 @@ Status reports loading, ready (idle), recording, transcribing, stopping or stopp
 - Microphone capture opens only while dictating; audio is buffered in RAM rather than written to recordings on disk.
 - The daemon listens on a permission-restricted local Unix socket, not a network port.
 - Text is inserted only if the same top-level X11 window remains focused; otherwise it is copied for manual paste. The exact field within a window cannot be verified.
-- Clipboard contents are replaced. Clipboard managers and receiving applications may retain or transmit the transcript; LiteFlow cannot control their privacy policies.
+- Clipboard contents are replaced. Clipboard managers and receiving applications may retain or transmit the transcript; ParrotFlow cannot control their privacy policies.
 - Live daemon telemetry records timing and signal statistics, not transcript text. Explicit benchmark/probe commands can display or save transcripts locally.
 - Downloads and system package installation need internet access; offline operation begins once setup completes.
 
-## Developer architecture: how local voice-to-text works
+## Architecture
 
 ```text
 XFCE F8 -> launcher -> persistent Rust daemon
@@ -116,24 +124,22 @@ XFCE F8 -> launcher -> persistent Rust daemon
     -> X11 focus check -> clipboard + paste shortcut
 ```
 
-Rust handles orchestration and audio capture without a garbage-collected runtime. Sherpa-ONNX supplies native inference bindings; neural-network kernels are not reimplemented in Rust. This preserves the existing low-overhead desktop integration rather than claiming a language alone improves WER.
-
-The decoder receives full utterances up to 30 seconds. Longer dictations split near a quieter boundary between 25 and 30 seconds; the session limit is 120 seconds, with explicit failure rather than silent truncation. The selected ONNX export is offline-final, not live streaming, despite the upstream model supporting both modes. No extra VAD or generative text rewriting model is installed. Terminal text is flattened and no Enter is sent.
+Rust manages audio capture and desktop controls; Sherpa-ONNX runs Parakeet inference. Audio is processed after release, with longer recordings split at quiet boundaries (30-second segments, 120-second session limit). No additional speech or text-generation model is installed by the desktop app.
 
 ### Reproduce terminal benchmarks
 
 One lightweight inference check on the bundled human-speech fixture:
 
 ```bash
-~/.local/bin/liteflow-rust quit
-LITEFLOW_THREADS=1 ~/.local/bin/liteflow-rust bench --fast \
+~/.local/bin/parrotflow-rust quit
+LITEFLOW_THREADS=1 ~/.local/bin/parrotflow-rust bench --fast \
   "${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust/samples/parakeet-0.wav"
 ```
 
 Only run quit if the daemon is active. For a controlled accuracy/latency comparison, prepare multiple real WAV files and a JSON filename-to-reference transcript map, then:
 
 ```bash
-LITEFLOW_REPEATS=1 ~/.local/bin/liteflow-rust-benchmark \
+LITEFLOW_REPEATS=1 ~/.local/bin/parrotflow-rust-benchmark \
   --references references.json sample.wav another.wav
 ```
 
@@ -142,8 +148,8 @@ The benchmark script measures one and two threads, paced and unpaced replay, WER
 ### Troubleshooting
 
 ```bash
-~/.local/bin/liteflow-rust status
-pgrep -af 'liteflow-rust'
+~/.local/bin/parrotflow-rust status
+pgrep -af 'parrotflow-rust'
 ss -xlp | grep liteflow
 tail -n 20 ~/.local/state/liteflow-rust/daemon.log
 pactl get-source-volume @DEFAULT_SOURCE@
@@ -151,7 +157,7 @@ pactl get-source-volume @DEFAULT_SOURCE@
 
 If installation reports a readiness failure after successful inference, inspect the daemon status and log before launching again. A duplicate-daemon error means the daemon ownership lock or an older live socket is in use. Do not remove a live socket or redownload model weights. The current daemon uses a lifetime lock and releases the X11 grab when it exits. If F9 is already grabbed by another app, startup fails explicitly.
 
-If recognition is poor, check the selected microphone and input saturation; distorted audio cannot be recovered merely by switching models. `liteflow-rust probe 7` tests the microphone locally and prints recognized text. Use explicit audio source/channel settings when needed (see `src/main.rs`: `LITEFLOW_AUDIO_BACKEND`, `LITEFLOW_PULSE_SOURCE`, `LITEFLOW_PULSE_CHANNEL`, `LITEFLOW_INPUT_DEVICE`, `LITEFLOW_INPUT_CHANNEL`, `LITEFLOW_GAIN`).
+If recognition is poor, check the selected microphone and input saturation; distorted audio cannot be recovered merely by switching models. `parrotflow-rust probe 7` tests the microphone locally and prints recognized text. Use explicit audio source/channel settings when needed (see `src/main.rs`: `LITEFLOW_AUDIO_BACKEND`, `LITEFLOW_PULSE_SOURCE`, `LITEFLOW_PULSE_CHANNEL`, `LITEFLOW_INPUT_DEVICE`, `LITEFLOW_INPUT_CHANNEL`, `LITEFLOW_GAIN`).
 
 ## Upstream resources
 
@@ -159,3 +165,7 @@ If recognition is poor, check the selected microphone and input saturation; dist
 - [Pinned Sherpa-ONNX INT8 model files](https://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming/tree/8c3a10fb13408c7a7054f6898958bf1c64a8d6c7).
 - [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) and [Rust API 2.0.3](https://docs.rs/sherpa-onnx/2.0.3/sherpa_onnx/).
 - [QUILL real-speech benchmark](https://quillforall.org/docs/dictation-real-speech-benchmark-2026-10-22.html).
+
+## License
+
+The application source is MIT-licensed (see [LICENSE](LICENSE)). Third-party dependencies and downloaded model weights retain their own terms; the MIT license does not relicense them. See the upstream model cards and browser model attribution linked above.

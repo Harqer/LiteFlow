@@ -28,8 +28,8 @@ with tempfile.TemporaryDirectory(prefix="liteflow-desktop-") as temp:
     runtime = tmp / "runtime"
     for directory in (bindir, mocks, runtime):
         directory.mkdir(parents=True, mode=0o700)
-    shutil.copy2(binary, bindir / "liteflow-rust")
-    exe = bindir / "liteflow-rust"
+    shutil.copy2(binary, bindir / "parrotflow-rust")
+    exe = bindir / "parrotflow-rust"
     env = dict(os.environ, XDG_CURRENT_DESKTOP="XFCE", HOME=str(home), XDG_CONFIG_HOME=str(home/".config"),
                XDG_STATE_HOME=str(home/".local/state"), XDG_RUNTIME_DIR=str(runtime),
                LITEFLOW_MODEL=str(model), LITEFLOW_AUDIO_BACKEND="pulse",
@@ -76,19 +76,19 @@ with wave.open(os.environ["LITEFLOW_TEST_WAV"], "rb") as w:
     launcher=None
     try:
         run("bash",root/"install-desktop-controls")
-        assert (tmp/"binding").read_text().strip()==str(bindir/"liteflow-toggle")
+        assert (tmp/"binding").read_text().strip()==str(bindir/"parrotflow-toggle")
         assert not (home/".config/autostart/liteflow-rust.desktop").exists()
         assert status()["state"]=="stopped"
-        launcher=subprocess.Popen([str(bindir/"liteflow-toggle")],env=env)
+        launcher=subprocess.Popen([str(bindir/"parrotflow-toggle")],env=env)
         await_state("loading",15)
         ready=await_state("ready",90)
         assert ready["keyboard"]=="F9" and ready["engine"]=="parakeet-unified-en-0.6b-int8"
         assert launcher.wait(timeout=15)==0
         for _ in range(100):
-            if (tmp/"notifications").exists() and "LiteFlow ready" in (tmp/"notifications").read_text(): break
+            if (tmp/"notifications").exists() and "ParrotFlow ready" in (tmp/"notifications").read_text(): break
             time.sleep(.05)
-        assert "LiteFlow ready" in (tmp/"notifications").read_text()
-        windows=run("xdotool","search","--name","^LiteFlow indicator$").stdout.strip().splitlines()
+        assert "ParrotFlow ready" in (tmp/"notifications").read_text()
+        windows=run("xdotool","search","--name","^ParrotFlow indicator$").stdout.strip().splitlines()
         assert len(windows)==1,windows
         window=windows[0]
         def position():
@@ -118,16 +118,16 @@ with wave.open(os.environ["LITEFLOW_TEST_WAV"], "rb") as w:
         assert observed[0]["engine"]=="parakeet-unified-en-0.6b-int8"
         assert run("xclip","-selection","clipboard","-o").stdout.strip()
         assert not any(r.get("error")=="unknown command" for r in rows)
-        run(bindir/"liteflow-toggle",timeout=30)
+        run(bindir/"parrotflow-toggle",timeout=30)
         assert status()["state"]=="stopped"
-        assert (tmp/"notifications").read_text().count("LiteFlow ready")==1
+        assert (tmp/"notifications").read_text().count("ParrotFlow ready")==1
         assert len((tmp/"notifications").read_text().splitlines())==1
-        assert run("xdotool","search","--name","^LiteFlow indicator$",check=False).returncode!=0
+        assert run("xdotool","search","--name","^ParrotFlow indicator$",check=False).returncode!=0
         assert not (runtime/"liteflow-rust/control.sock").exists()
         # A new daemon must reclaim F9 after shutdown without a stale socket.
-        run(bindir/"liteflow-toggle",timeout=100)
+        run(bindir/"parrotflow-toggle",timeout=100)
         await_state("ready",90)
-        run(bindir/"liteflow-toggle",timeout=30)
+        run(bindir/"parrotflow-toggle",timeout=30)
         assert status()["state"]=="stopped"
         print("PASS: installer binding, loading, ready, duplicate lock, F9 press/release, inference, clipboard, shutdown, restart")
     except BaseException:
