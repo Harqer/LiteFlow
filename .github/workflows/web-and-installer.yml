@@ -2,7 +2,7 @@ name: Web and installer checks
 on:
   pull_request:
   push:
-    branches: [main, feat/qubit-dictate-launch]
+    branches: [main, feat/qubit-dictate-launch, feat/parrotflow-rebrand]
 permissions:
   contents: read
 jobs:
@@ -15,7 +15,7 @@ jobs:
           node-version: '22'
       - name: Shell syntax
         run: |
-          for file in install.sh scripts/install-and-run scripts/liteflow; do bash -n "$file" || exit; done
+          for file in install.sh scripts/install-and-run scripts/parrotflow; do bash -n "$file" || exit; done
       - name: Browser module syntax
         run: |
           for file in docs/app.js docs/asr-worker.js docs/sw.js; do
@@ -24,3 +24,21 @@ jobs:
       - name: Manifest and shell assets
         run: |
           node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync("docs/manifest.webmanifest"));if(m.display!=="standalone")throw Error("Not standalone");for(const i of m.icons)fs.accessSync("docs/"+i.src);for(const f of ["index.html","style.css","app.js","asr-worker.js","sw.js"])fs.accessSync("docs/"+f);'
+  gitnexus:
+    if: github.head_ref == 'feat/parrotflow-rebrand' || github.ref == 'refs/heads/feat/parrotflow-rebrand'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Index and trace runtime identifiers
+        run: |
+          npx --yes gitnexus analyze
+          npx --yes gitnexus context data_dir
+          npx --yes gitnexus impact data_dir --direction upstream
+          npx --yes gitnexus context socket_path
+          npx --yes gitnexus impact socket_path --direction upstream
+          npx --yes gitnexus context model_dir
+          npx --yes gitnexus impact model_dir --direction upstream

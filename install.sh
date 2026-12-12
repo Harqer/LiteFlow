@@ -54,7 +54,7 @@ else
   # Compile & run source tests before replacing a working installation.
   cargo test --locked --release --jobs "$CARGO_BUILD_JOBS"
   cargo build --locked --release --jobs "$CARGO_BUILD_JOBS"
-  candidate="${CARGO_TARGET_DIR:-target}/release/liteflow-rust"
+  candidate="${CARGO_TARGET_DIR:-target}/release/parrotflow-rust"
 fi
 name=sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming
 revision=8c3a10fb13408c7a7054f6898958bf1c64a8d6c7
@@ -88,27 +88,35 @@ import json, sys
 rows=[json.loads(s) for s in open(sys.argv[1]) if s.strip().startswith('{')]
 assert any(r.get('engine')=='parakeet-unified-en-0.6b-int8' and r.get('text','').strip() and r.get('decode_steps',0)>0 for r in rows), 'Parakeet speech smoke test failed'
 PY
-bin="$HOME/.local/bin/liteflow-rust"
+bin="$HOME/.local/bin/parrotflow-rust"
 # Stop the previous daemon before replacing its executable; never kill unrelated processes.
-if [[ -x "$bin" ]] && pgrep -u "$UID" -x liteflow-rust >/dev/null; then
-    if ! timeout 15s "$bin" quit >/dev/null 2>&1; then
+for old_name in liteflow-rust parrotflow-rust; do
+  old_bin="$HOME/.local/bin/$old_name"
+  if pgrep -u "$UID" -x "$old_name" >/dev/null; then
+    [[ -x "$old_bin" ]] || { echo "Running daemon has no installed command: $old_name" >&2; exit 1; }
+    if ! timeout 15s "$old_bin" quit >/dev/null 2>&1; then
         echo "Previous daemon busy or unavailable. Stop it, then rerun install." >&2; exit 1
     fi
     for ((i=0;i<150;i++)); do
-        pgrep -u "$UID" -x liteflow-rust >/dev/null || break
+        pgrep -u "$UID" -x "$old_name" >/dev/null || break
         sleep 0.1
     done
-    if pgrep -u "$UID" -x liteflow-rust >/dev/null; then
+    if pgrep -u "$UID" -x "$old_name" >/dev/null; then
         echo "Previous daemon did not exit. No executable replaced." >&2; exit 1
     fi
-fi
+  fi
+done
 bash scripts/install-desktop-controls
 install -m 755 "$candidate" "$bin.new"
 mv -f -- "$bin.new" "$bin"
-install -m 755 scripts/liteflow "$HOME/.local/bin/liteflow"
-install -m 755 benchmark.sh "$HOME/.local/bin/liteflow-rust-benchmark"
+install -m 755 scripts/parrotflow "$HOME/.local/bin/parrotflow"
+install -m 755 benchmark.sh "$HOME/.local/bin/parrotflow-rust-benchmark"
 install -m 755 summarize.py "$data/summarize.py"
-printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/liteflow-rust-benchmark"
+# Old command names remain compatible with existing scripts and shortcuts.
+for suffix in "" -rust -toggle -rust-daemon -rust-benchmark; do
+    ln -sfn -- "parrotflow$suffix" "$HOME/.local/bin/liteflow$suffix"
+done
+printf '\nInstalled: %s\nModel: %s\nPress F8 to load Parakeet; wait for Ready; hold F9 to dictate. Press F8 again to stop.\nBenchmark: %s\n' "$bin" "$model" "$HOME/.local/bin/parrotflow-rust-benchmark"
 printf 'Model files: 663043117 bytes (about 632 MiB)\n'
 if [[ -d "$data/model" ]]; then
   printf 'Previous Zipformer directory retained for rollback: %s\n' "$data/model"

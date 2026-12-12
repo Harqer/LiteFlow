@@ -25,6 +25,7 @@ def is_f8(bindings):
     return any(x.lower() == "f8" for x in bindings)
 
 def configure(command):
+    legacy = shlex.quote(os.path.join(os.path.dirname(command), "liteflow-toggle"))
     command = shlex.quote(command)
     slots = value(run("get", ROOT, "custom-list"))
     owned = []
@@ -33,7 +34,7 @@ def configure(command):
             continue
         binding = value(run("get", schema(slot), "binding"))
         current = value(run("get", schema(slot), "command"))
-        if current == command:
+        if current in (command, legacy):
             owned.append((slot, is_f8(binding)))
         elif is_f8(binding):
             raise RuntimeError("F8 already belongs to " + current)
@@ -50,12 +51,12 @@ def configure(command):
             raise RuntimeError("F8 already belongs to " + parts[0] + " " + parts[1])
     active = [slot for slot, has_f8 in owned if has_f8]
     if len(active) > 1:
-        raise RuntimeError("Multiple LiteFlow F8 bindings; remove the duplicate in Keyboard settings.")
+        raise RuntimeError("Multiple ParrotFlow F8 bindings; remove the duplicate in Keyboard settings.")
     slot = active[0] if active else (owned[0][0] if owned else None)
     if slot is None:
         slot = next("custom" + str(i) for i in range(len(slots)+1) if "custom" + str(i) not in slots)
     key = schema(slot)
-    run("set", key, "name", "'LiteFlow'")
+    run("set", key, "name", "'ParrotFlow'")
     run("set", key, "command", repr(command))
     current_bindings = value(run("get", key, "binding"))
     if not is_f8(current_bindings):
@@ -70,5 +71,5 @@ if __name__ == "__main__":
     try:
         configure(os.path.abspath(sys.argv[1]))
     except (RuntimeError, subprocess.CalledProcessError, ValueError, SyntaxError) as e:
-        print("LiteFlow shortcut setup failed: " + str(e), file=sys.stderr)
+        print("ParrotFlow shortcut setup failed: " + str(e), file=sys.stderr)
         sys.exit(1)

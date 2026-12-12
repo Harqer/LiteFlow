@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "LiteFlow",
-  "short_name": "LiteFlow",
+  "name": "ParrotFlow",
+  "short_name": "ParrotFlow",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

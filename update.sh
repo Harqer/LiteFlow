@@ -11,7 +11,7 @@ if [[ $# == 0 ]] && grep -q 'exec "$HOME/.local/bin/liteflow-moonshine" daemon' 
 fi
 if [[ $EUID == 0 ]]; then echo "Run as your desktop user." >&2; exit 1; fi
 if ! command -v cargo >/dev/null && [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
-bin="$HOME/.local/bin/liteflow-rust"
+bin="$HOME/.local/bin/parrotflow-rust"
 launcher="$HOME/.local/bin/liteflow-rust-daemon"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
 model="${LITEFLOW_MODEL:-$data/model}"
@@ -27,7 +27,7 @@ if [[ ! -s "$model/$decoder" ]]; then
 fi
 cargo test --locked --offline --release
 cargo build --locked --offline --release
-candidate="$PWD/target/release/liteflow-rust"
+candidate="$PWD/target/release/parrotflow-rust"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "=== Official mixed precision speech regression ==="

@@ -29,16 +29,23 @@ class ShortcutTests(unittest.TestCase):
         raise AssertionError(op)
     def test_preserve_and_repeat(self):
         with patch.object(mod,"run",self.fake):
-            mod.configure("/home/user/.local/bin/liteflow-toggle")
-            mod.configure("/home/user/.local/bin/liteflow-toggle")
+            mod.configure("/home/user/.local/bin/parrotflow-toggle")
+            mod.configure("/home/user/.local/bin/parrotflow-toggle")
         self.assertEqual(self.settings[(mod.ROOT,"custom-list")],["custom0","custom1"])
         self.assertEqual(self.settings[(mod.schema("custom0"),"binding")],["F7"])
         self.assertEqual(self.settings[(mod.schema("custom1"),"binding")],["F8"])
+    def test_legacy_f8_migration(self):
+        self.settings[(mod.schema("custom0"),"binding")]=["F8"]
+        self.settings[(mod.schema("custom0"),"command")]="/home/user/.local/bin/liteflow-toggle"
+        with patch.object(mod,"run",self.fake):
+            mod.configure("/home/user/.local/bin/parrotflow-toggle")
+        self.assertEqual(self.settings[(mod.ROOT,"custom-list")],["custom0"])
+        self.assertEqual(self.settings[(mod.schema("custom0"),"command")],"/home/user/.local/bin/parrotflow-toggle")
     def test_conflict_no_write(self):
         self.settings[(mod.schema("custom0"),"binding")]=["F8"]
         with patch.object(mod,"run",self.fake):
             with self.assertRaisesRegex(RuntimeError,"already belongs"):
-                mod.configure("/home/user/.local/bin/liteflow-toggle")
+                mod.configure("/home/user/.local/bin/parrotflow-toggle")
         self.assertEqual(self.writes,[])
 class InstallerDispatchTests(unittest.TestCase):
     def test_cinnamon_with_xfce_tools_installed(self):
@@ -48,7 +55,7 @@ class InstallerDispatchTests(unittest.TestCase):
             scripts.mkdir()
             source=Path(__file__).parent
             shutil.copy2(source/"install-desktop-controls",scripts)
-            for filename in ("liteflow-toggle","liteflow-rust-daemon"):
+            for filename in ("parrotflow-toggle","parrotflow-rust-daemon"):
                 (scripts/filename).write_text("#!/bin/sh\n")
             (scripts/"configure-cinnamon-shortcut.py").write_text(
                 "import sys\nprint('Cinnamon backend:', sys.argv[1])\n")
@@ -70,6 +77,6 @@ class InstallerDispatchTests(unittest.TestCase):
                                   env=env,text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn("Cinnamon backend:",result.stdout)
-            self.assertTrue((home/".local/bin/liteflow-toggle").is_file())
+            self.assertTrue((home/".local/bin/parrotflow-toggle").is_file())
 
 if __name__=="__main__": unittest.main()

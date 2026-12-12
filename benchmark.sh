@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-bin="${LITEFLOW_BIN:-$HOME/.local/bin/liteflow-rust}"
+bin="${LITEFLOW_BIN:-$HOME/.local/bin/parrotflow-rust}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/liteflow-rust"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/liteflow-rust"
 mkdir -p "$state"; chmod 700 "$state"; umask 077

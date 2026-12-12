@@ -14,11 +14,11 @@ if [[ -z ${DISPLAY:-} ]]; then
     exit 1
 fi
 if [[ "$desktop" == *cinnamon* ]]; then
-    python3 configure-cinnamon-shortcut.py "$bin/liteflow-toggle"
+    python3 configure-cinnamon-shortcut.py "$bin/parrotflow-toggle"
 elif [[ "$desktop" == *xfce* ]] && command -v xfconf-query >/dev/null; then
     prop='/commands/custom/F8'
     existing=$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null || true)
-    if [[ -n "$existing" && "$existing" != "$bin/liteflow-toggle" ]]; then
+    if [[ -n "$existing" && "$existing" != "$bin/parrotflow-toggle" && "$existing" != "$bin/liteflow-toggle" ]]; then
         echo "F8 belongs to another application: $existing. Free F8 in XFCE settings, then rerun this script." >&2
         exit 1
     fi
@@ -54,19 +54,21 @@ if [[ -d "$config/autostart" ]]; then
         fi
     done
 fi
-install -m 755 liteflow-toggle "$bin/liteflow-toggle"
-install -m 755 liteflow-rust-daemon "$bin/liteflow-rust-daemon"
+install -m 755 parrotflow-toggle "$bin/parrotflow-toggle"
+install -m 755 parrotflow-rust-daemon "$bin/parrotflow-rust-daemon"
 if [[ "$desktop" == *cinnamon* ]]; then
     : # Cinnamon binding was configured and verified above.
 elif [[ "$desktop" == *xfce* ]]; then
     if [[ -z "$existing" ]]; then
-        xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$bin/liteflow-toggle"
+        xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$bin/parrotflow-toggle"
+    elif [[ "$existing" == "$bin/liteflow-toggle" ]]; then
+        xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -s "$bin/parrotflow-toggle"
     fi
-    [[ $(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop") == "$bin/liteflow-toggle" ]] || {
+    [[ $(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop") == "$bin/parrotflow-toggle" ]] || {
         echo "F8 registration could not be verified." >&2; exit 1;
     }
     echo 'F8 configured. F9 is registered by the daemon at startup.'
 else
-    echo "No supported desktop shortcut backend detected. Bind F8 to $bin/liteflow-toggle in your desktop settings." >&2
+    echo "No supported desktop shortcut backend detected. Bind F8 to $bin/parrotflow-toggle in your desktop settings." >&2
     exit 1
 fi
